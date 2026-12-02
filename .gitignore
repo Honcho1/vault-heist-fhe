@@ -1,0 +1,17 @@
+node_modules/
+.env
+.env.local
+.env.*.local
+*.log
+
+packages/contracts/artifacts/
+packages/contracts/cache/
+packages/contracts/typechain-types/
+packages/contracts/deployments/
+packages/contracts/coverage/
+packages/contracts/coverage.json
+packages/contracts/fhevmTemp/
+
+packages/frontend/.next/
+packages/frontend/dist/
+packages/frontend/out/
