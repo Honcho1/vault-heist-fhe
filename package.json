@@ -1,0 +1,17 @@
+{
+  "name": "vault-heist-fhe",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/contracts",
+    "packages/frontend"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "compile": "npm -w packages/contracts run compile",
+    "test:contracts": "npm -w packages/contracts run test",
+    "dev:frontend": "npm -w packages/frontend run dev"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "@vault-heist/frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node -e \"console.log('Frontend workspace initialized; UI pending')\""
+  }
+}
