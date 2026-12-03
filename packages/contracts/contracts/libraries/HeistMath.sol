@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
-import { FHE, ebool, euint8, euint16 } from "@fhevm/solidity/lib/FHE.sol";
+import { FHE, ebool, euint8, euint16, euint32 } from "@fhevm/solidity/lib/FHE.sol";
 
 /**
  * @title HeistMath
- * @notice Homomorphic validation, clamping, Smoke Bomb tracking, and Shadow Bot move generation
- *         helpers for `VaultHeist`. All routines operate obliviously via `FHE.select` without
- *         branching on encrypted values.
+ * @notice Homomorphic validation, clamping, Smoke Bomb tracking, Shadow Bot move generation,
+ *         and branchless vault resolution helpers for `VaultHeist`. All routines operate
+ *         obliviously via `FHE.select` without branching on encrypted values.
  */
 library HeistMath {
     uint8 internal constant MIN_VAULT_ID = 1;
     uint8 internal constant MAX_VAULT_ID = 3;
+    uint8 internal constant SMOKE_CANCELLED_CODE = 99;
 
     uint8 internal constant SHADOW_BOT_VAULT_SPAN = 3;
     uint16 internal constant SHADOW_BOT_MIN_BID = 5;
@@ -82,5 +83,48 @@ library HeistMath {
             FHE.not(botHasUsedSmoke)
         );
         updatedHasUsed = FHE.or(botHasUsedSmoke, validSmoke);
+    }
+
+    /**
+     * @notice Evaluates whether a player uniquely wins a vault without smoke cancellation.
+     * @param atVault True iff the player targeted this vault.
+     * @param bidHere Player's bid at this vault (`validBid` if `atVault`, else `0`).
+     * @param maxBid Highest bid among all visitors at this vault.
+     * @param maxBidTieCount Count of visitors at this vault whose bid equals `maxBid`.
+     * @param heistCancelledBySmoke True iff the vault was contested and at least one visitor used Smoke Bomb.
+     * @return isVaultWinner True iff all four win conditions hold.
+     */
+    function computeIsVaultWinner(
+        ebool atVault,
+        euint16 bidHere,
+        euint16 maxBid,
+        euint8 maxBidTieCount,
+        ebool heistCancelledBySmoke
+    ) internal returns (ebool isVaultWinner) {
+        ebool canWin = FHE.and(atVault, FHE.not(heistCancelledBySmoke));
+        ebool uniqueTopBid = FHE.and(FHE.eq(bidHere, maxBid), FHE.eq(maxBidTieCount, FHE.asEuint8(1)));
+        isVaultWinner = FHE.and(canWin, uniqueTopBid);
+    }
+
+    /**
+     * @notice Computes the encrypted Energy deducted for a player at a single vault.
+     * @param atVault True iff the player targeted this vault.
+     * @param isContested True iff more than one player visited this vault.
+     * @param heistCancelledBySmoke True iff the vault was contested and smoked.
+     * @param isVaultWinner True iff the player uniquely won this vault.
+     * @param bidHere Player's bid at this vault (`validBid` if `atVault`, else `0`).
+     * @return energyCost `0` if absent/smoked, full `bidHere` if winner or uncontested, or `bidHere >> 1` if contested loss/tie.
+     */
+    function computeEnergyCost(
+        ebool atVault,
+        ebool isContested,
+        ebool heistCancelledBySmoke,
+        ebool isVaultWinner,
+        euint16 bidHere
+    ) internal returns (euint16 energyCost) {
+        ebool payZero = FHE.or(FHE.not(atVault), heistCancelledBySmoke);
+        ebool payFull = FHE.or(isVaultWinner, FHE.not(isContested));
+        euint16 activeCost = FHE.select(payFull, bidHere, FHE.shr(bidHere, 1));
+        energyCost = FHE.select(payZero, FHE.asEuint16(0), activeCost);
     }
 }
