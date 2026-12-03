@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
-import { FHE, euint8, euint16, euint32 } from "@fhevm/solidity/lib/FHE.sol";
+import {
+    FHE,
+    ebool,
+    euint8,
+    euint16,
+    euint32,
+    externalEuint8,
+    externalEuint16
+} from "@fhevm/solidity/lib/FHE.sol";
 import { ZamaEthereumConfig } from "@fhevm/solidity/config/ZamaConfig.sol";
 import { HeistLootToken } from "./HeistLootToken.sol";
+import { HeistMath } from "./libraries/HeistMath.sol";
 
 /**
  * @title VaultHeist
- * @notice Part 1 of the Vault Heist FHEVM game contract:
+ * @notice Vault Heist FHEVM game contract:
  *         Match state structures, multiplayer lobby, ephemeral session key delegation,
- *         solo Shadow Bot initialization, pre-seeded public/mystery vaults, and Scanner gadget activation.
+ *         solo Shadow Bot initialization, pre-seeded public/mystery vaults, Scanner gadget,
+ *         packed encrypted move submission, homomorphic clamping, Smoke Bomb tracking, and Shadow Bot moves.
  */
 contract VaultHeist is ZamaEthereumConfig {
     /// @notice Confidential cLOOT token rewarded to match winners.
@@ -70,6 +80,12 @@ contract VaultHeist is ZamaEthereumConfig {
         euint16 mysteryVault;
     }
 
+    struct EncryptedMove {
+        euint8 targetVault;
+        euint16 validBid;
+        ebool validSmoke;
+    }
+
     /// @notice Auto-incrementing match ID counter (1-indexed so id == 0 means non-existent).
     uint256 public nextMatchId = 1;
 
@@ -79,8 +95,17 @@ contract VaultHeist is ZamaEthereumConfig {
     /// @notice Per-match, per-player encrypted state and gadget usage flags.
     mapping(uint256 => mapping(address => PlayerState)) internal _playerStates;
 
+    /// @notice Per-match, per-player encrypted Smoke Bomb consumption flag (hides usage from rivals).
+    mapping(uint256 => mapping(address => ebool)) public hasUsedSmoke;
+
     /// @notice Per-match, per-turn (1..MAX_TURNS) public and encrypted mystery vaults.
     mapping(uint256 => mapping(uint8 => TurnVaults)) internal _turnVaults;
+
+    /// @notice Per-match, per-turn, per-player encrypted moves.
+    mapping(uint256 => mapping(uint8 => mapping(address => EncryptedMove))) internal _turnMoves;
+
+    /// @notice Tracks whether a player has submitted their move for a given match turn.
+    mapping(uint256 => mapping(uint8 => mapping(address => bool))) public hasSubmitted;
 
     /// @notice Ephemeral session signer delegated by a player wallet.
     mapping(address => address) public sessionKeyOf;
@@ -93,6 +118,8 @@ contract VaultHeist is ZamaEthereumConfig {
     event PlayerJoined(uint256 indexed matchId, address indexed player);
     event MatchStarted(uint256 indexed matchId, uint8 currentTurn, uint256 turnDeadline, uint256 playerCount);
     event ScannerActivated(uint256 indexed matchId, address indexed player, uint8 turn);
+    event MoveSubmitted(uint256 indexed matchId, uint8 indexed turn, address indexed player);
+    event TurnResolved(uint256 indexed matchId, uint8 indexed turn);
 
     error InvalidLootToken();
     error InvalidSessionKey(address signer);
@@ -107,6 +134,7 @@ contract VaultHeist is ZamaEthereumConfig {
     error UnauthorizedCaller(uint256 matchId, address caller);
     error NotMatchPlayer(uint256 matchId, address caller);
     error ScannerAlreadyUsed(uint256 matchId, address player);
+    error MoveAlreadySubmitted(uint256 matchId, uint8 turn, address player);
     error InvalidTurn(uint8 turn);
     error ShadowBotNotAllowed();
 
@@ -255,6 +283,71 @@ contract VaultHeist is ZamaEthereumConfig {
     }
 
     /**
+     * @notice Submits a packed encrypted turn move (`targetVault`, `bidAmount`, `useSmokeBomb`) for `player`.
+     * @dev Callable by `player` directly or by `sessionKeyOf[player]` without wallet popups.
+     *      All input validation is performed homomorphically without reverting on encrypted values.
+     *      In Solo mode (`vsShadowBot == true`), automatically generates the Shadow Bot's encrypted move.
+     *      When all players have submitted for `currentTurn`, invokes `_resolveTurn(matchId)` atomically.
+     * @param matchId Identifier of the active match.
+     * @param player Registered participant address whose move is being submitted.
+     * @param extTargetVault External encrypted target vault (`1`, `2`, or `3`; out-of-bounds clamped to `1`).
+     * @param extBidAmount External encrypted energy bid (clamped to `encryptedEnergy[player]`).
+     * @param extUseSmokeBomb External encrypted Smoke Bomb flag (`1` to request one-time Smoke Bomb).
+     * @param inputProof Packed ZKPoK input proof covering all three external handles (bound to `msg.sender`).
+     */
+    function submitMove(
+        uint256 matchId,
+        address player,
+        externalEuint8 extTargetVault,
+        externalEuint16 extBidAmount,
+        externalEuint8 extUseSmokeBomb,
+        bytes calldata inputProof
+    ) external {
+        uint8 turn = _validateMoveSubmission(matchId, player);
+
+        EncryptedMove storage mv = _turnMoves[matchId][turn][player];
+        {
+            euint8 validVault = HeistMath.clampTargetVault(FHE.fromExternal(extTargetVault, inputProof));
+            FHE.allowThis(validVault);
+            FHE.allow(validVault, player);
+            mv.targetVault = validVault;
+        }
+        {
+            euint16 validBid = HeistMath.clampBidAmount(
+                FHE.fromExternal(extBidAmount, inputProof),
+                _playerStates[matchId][player].encryptedEnergy
+            );
+            FHE.allowThis(validBid);
+            FHE.allow(validBid, player);
+            mv.validBid = validBid;
+        }
+        {
+            (ebool validSmoke, ebool updatedHasUsedSmoke) = HeistMath.evaluateSmokeBomb(
+                FHE.fromExternal(extUseSmokeBomb, inputProof),
+                hasUsedSmoke[matchId][player]
+            );
+            hasUsedSmoke[matchId][player] = updatedHasUsedSmoke;
+            FHE.allowThis(updatedHasUsedSmoke);
+            FHE.allow(updatedHasUsedSmoke, player);
+
+            FHE.allowThis(validSmoke);
+            FHE.allow(validSmoke, player);
+            mv.validSmoke = validSmoke;
+        }
+
+        hasSubmitted[matchId][turn][player] = true;
+        emit MoveSubmitted(matchId, turn, player);
+
+        if (_matches[matchId].vsShadowBot && !hasSubmitted[matchId][turn][SHADOW_BOT_ADDRESS]) {
+            _submitShadowBotMove(matchId, turn);
+        }
+
+        if (_allPlayersSubmitted(matchId, turn)) {
+            _resolveTurn(matchId);
+        }
+    }
+
+    /**
      * @notice Returns core match metadata and participant list.
      */
     function getMatch(
@@ -305,6 +398,22 @@ contract VaultHeist is ZamaEthereumConfig {
         }
         TurnVaults storage tv = _turnVaults[matchId][turn];
         return (tv.publicVaults, tv.mysteryVault);
+    }
+
+    /**
+     * @notice Returns a player's stored encrypted move handles for a given turn (1..5).
+     */
+    function getTurnMove(
+        uint256 matchId,
+        uint8 turn,
+        address player
+    ) external view returns (euint8 targetVault, euint16 validBid, ebool validSmoke) {
+        _getExistingMatch(matchId);
+        if (turn == 0 || turn > MAX_TURNS) {
+            revert InvalidTurn(turn);
+        }
+        EncryptedMove storage mv = _turnMoves[matchId][turn][player];
+        return (mv.targetVault, mv.validBid, mv.validSmoke);
     }
 
     /**
@@ -388,18 +497,22 @@ contract VaultHeist is ZamaEthereumConfig {
             address player = m.players[i];
             euint16 energy = FHE.asEuint16(STARTING_ENERGY);
             euint32 loot = FHE.asEuint32(0);
+            ebool smokeUsed = FHE.asEbool(false);
 
             FHE.allowThis(energy);
             FHE.allowThis(loot);
+            FHE.allowThis(smokeUsed);
 
             if (player != SHADOW_BOT_ADDRESS) {
                 FHE.allow(energy, player);
                 FHE.allow(loot, player);
+                FHE.allow(smokeUsed, player);
             }
 
             PlayerState storage ps = _playerStates[matchId][player];
             ps.encryptedEnergy = energy;
             ps.encryptedLoot = loot;
+            hasUsedSmoke[matchId][player] = smokeUsed;
         }
 
         for (uint8 turn = 1; turn <= MAX_TURNS; ++turn) {
@@ -417,5 +530,79 @@ contract VaultHeist is ZamaEthereumConfig {
         }
 
         emit MatchStarted(matchId, m.currentTurn, m.turnDeadline, playerCount);
+    }
+
+    function _validateMoveSubmission(uint256 matchId, address player) internal view returns (uint8 turn) {
+        Match storage m = _getExistingMatch(matchId);
+        if (m.status != MatchStatus.Active) {
+            revert MatchNotActive(matchId, m.status);
+        }
+        if (player == address(0) || player == SHADOW_BOT_ADDRESS || !_playerStates[matchId][player].joined) {
+            revert NotMatchPlayer(matchId, player);
+        }
+        if (!_isAuthorizedFor(player, msg.sender)) {
+            revert UnauthorizedCaller(matchId, msg.sender);
+        }
+
+        turn = m.currentTurn;
+        if (hasSubmitted[matchId][turn][player]) {
+            revert MoveAlreadySubmitted(matchId, turn, player);
+        }
+    }
+
+    function _submitShadowBotMove(uint256 matchId, uint8 turn) internal {
+        (
+            euint8 botVault,
+            euint16 botBid,
+            ebool botSmoke,
+            ebool updatedBotHasUsedSmoke
+        ) = HeistMath.generateShadowBotMove(
+            _playerStates[matchId][SHADOW_BOT_ADDRESS].encryptedEnergy,
+            hasUsedSmoke[matchId][SHADOW_BOT_ADDRESS]
+        );
+
+        hasUsedSmoke[matchId][SHADOW_BOT_ADDRESS] = updatedBotHasUsedSmoke;
+        FHE.allowThis(updatedBotHasUsedSmoke);
+
+        FHE.allowThis(botVault);
+        FHE.allowThis(botBid);
+        FHE.allowThis(botSmoke);
+
+        EncryptedMove storage mv = _turnMoves[matchId][turn][SHADOW_BOT_ADDRESS];
+        mv.targetVault = botVault;
+        mv.validBid = botBid;
+        mv.validSmoke = botSmoke;
+
+        hasSubmitted[matchId][turn][SHADOW_BOT_ADDRESS] = true;
+        emit MoveSubmitted(matchId, turn, SHADOW_BOT_ADDRESS);
+    }
+
+    function _allPlayersSubmitted(uint256 matchId, uint8 turn) internal view returns (bool) {
+        address[] storage players = _matches[matchId].players;
+        uint256 playerCount = players.length;
+        for (uint256 i = 0; i < playerCount; ++i) {
+            if (!hasSubmitted[matchId][turn][players[i]]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @notice Minimal turn resolution hook (Task 4 stub) that advances match turn state once all players submit.
+     * @dev Overridden/expanded in Task 5 with full homomorphic vault resolution, energy deduction, and loot payouts.
+     * @param matchId Identifier of the active match being resolved.
+     */
+    function _resolveTurn(uint256 matchId) internal virtual {
+        Match storage m = _matches[matchId];
+        uint8 resolvedTurn = m.currentTurn;
+        emit TurnResolved(matchId, resolvedTurn);
+
+        if (resolvedTurn >= MAX_TURNS) {
+            m.status = MatchStatus.Finished;
+        } else {
+            m.currentTurn = resolvedTurn + 1;
+            m.turnDeadline = block.timestamp + TURN_TIMEOUT;
+        }
     }
 }
