@@ -1,10 +1,11 @@
 import { expect } from "chai";
 import { ethers, fhevm } from "hardhat";
+import { time } from "@nomicfoundation/hardhat-network-helpers";
 import { FhevmType } from "@fhevm/hardhat-plugin";
 import type { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
 import type { HeistLootToken, VaultHeist } from "../typechain-types";
 
-describe("VaultHeist (Part 2: submitMove, HeistMath Clamping, Smoke Bomb & Shadow Bot)", function () {
+describe("VaultHeist (Move Submission, Homomorphic Resolution, Timeout & ERC-7984 Payouts)", function () {
   const SHADOW_BOT_ADDRESS = "0x000000000000000000000000000000000000B071";
 
   let deployer: HardhatEthersSigner;
@@ -15,6 +16,7 @@ describe("VaultHeist (Part 2: submitMove, HeistMath Clamping, Smoke Bomb & Shado
   let sessionBob: HardhatEthersSigner;
 
   let lootToken: HeistLootToken;
+  let lootTokenAddress: string;
   let vaultHeist: VaultHeist;
   let vaultHeistAddress: string;
 
@@ -78,6 +80,7 @@ describe("VaultHeist (Part 2: submitMove, HeistMath Clamping, Smoke Bomb & Shado
 
     return {
       lootToken: deployedToken,
+      lootTokenAddress: deployedTokenAddress,
       vaultHeist: deployedHeist,
       vaultHeistAddress: deployedHeistAddress,
     };
@@ -90,13 +93,25 @@ describe("VaultHeist (Part 2: submitMove, HeistMath Clamping, Smoke Bomb & Shado
     return 1n;
   }
 
+  async function decryptPlayerBalances(matchId: bigint, player: HardhatEthersSigner) {
+    const state = await vaultHeist.getPlayerState(matchId, player.address);
+    const energy = await fhevm.userDecryptEuint(
+      FhevmType.euint16,
+      state.encryptedEnergy,
+      vaultHeistAddress,
+      player,
+    );
+    const loot = await fhevm.userDecryptEuint(FhevmType.euint32, state.encryptedLoot, vaultHeistAddress, player);
+    return { energy, loot, state };
+  }
+
   beforeEach(async function () {
     if (!fhevm.isMock) {
       this.skip();
     }
 
     [deployer, alice, bob, eve, sessionAlice, sessionBob] = await ethers.getSigners();
-    ({ lootToken, vaultHeist, vaultHeistAddress } = await deployFixture());
+    ({ lootToken, lootTokenAddress, vaultHeist, vaultHeistAddress } = await deployFixture());
   });
 
   describe("Homomorphic Bid Clamping", function () {
@@ -349,6 +364,233 @@ describe("VaultHeist (Part 2: submitMove, HeistMath Clamping, Smoke Bomb & Shado
       );
       await expectDecryptToFail(() => fhevm.userDecryptEbool(aliceMove.validSmoke, vaultHeistAddress, bob));
       await expectDecryptToFail(() => fhevm.userDecryptEbool(aliceSmokeFlag, vaultHeistAddress, bob));
+    });
+  });
+
+  describe("Branchless Homomorphic Vault Resolution & Selective Public Reveals", function () {
+    it("allows solo 0-Energy infiltration to win 100% of vault loot and deduct 0 Energy", async function () {
+      const matchId = await createActiveMultiplayerMatch();
+      const turn1Vaults = await vaultHeist.getTurnVaults(matchId, 1);
+
+      // Alice infiltrates Vault 1 uncontested with 0 Energy; Bob infiltrates Mystery Vault 3 uncontested with 0 Energy
+      await (await submitEncryptedMove(matchId, alice, sessionAlice, 1, 0, 0)).wait();
+      await expect(submitEncryptedMove(matchId, bob, sessionBob, 3, 0, 0))
+        .to.emit(vaultHeist, "TurnResolved")
+        .withArgs(matchId, 1);
+
+      // Selective public reveals for Turn 1
+      const summary = await vaultHeist.getTurnPublicSummary(matchId, 1);
+      const winnerV1 = await fhevm.publicDecryptEuint(FhevmType.euint8, summary.vaultWinnerCodes[0]);
+      const winnerV2 = await fhevm.publicDecryptEuint(FhevmType.euint8, summary.vaultWinnerCodes[1]);
+      const winnerV3 = await fhevm.publicDecryptEuint(FhevmType.euint8, summary.vaultWinnerCodes[2]);
+      const revealedMystery = await fhevm.publicDecryptEuint(FhevmType.euint16, summary.mysteryLoot);
+
+      expect(winnerV1).to.equal(1n); // Alice (1-based index 1)
+      expect(winnerV2).to.equal(0n); // Unvisited
+      expect(winnerV3).to.equal(2n); // Bob (1-based index 2)
+      expect(revealedMystery).to.be.gte(20n).and.lte(109n);
+
+      const aliceBal = await decryptPlayerBalances(matchId, alice);
+      const bobBal = await decryptPlayerBalances(matchId, bob);
+
+      expect(aliceBal.loot).to.equal(turn1Vaults.publicVaults[0]);
+      expect(aliceBal.energy).to.equal(100n);
+      expect(bobBal.loot).to.equal(revealedMystery);
+      expect(bobBal.energy).to.equal(100n);
+    });
+
+    it("resolves contested vault (Alice 40 vs Bob 20): winner pays full, loser pays half, private state stays hidden", async function () {
+      const matchId = await createActiveMultiplayerMatch();
+      const turn1Vaults = await vaultHeist.getTurnVaults(matchId, 1);
+
+      await (await submitEncryptedMove(matchId, alice, sessionAlice, 2, 40, 0)).wait();
+      await (await submitEncryptedMove(matchId, bob, sessionBob, 2, 20, 0)).wait();
+
+      const summary = await vaultHeist.getTurnPublicSummary(matchId, 1);
+      expect(await fhevm.publicDecryptEuint(FhevmType.euint8, summary.vaultWinnerCodes[0])).to.equal(0n);
+      expect(await fhevm.publicDecryptEuint(FhevmType.euint8, summary.vaultWinnerCodes[1])).to.equal(1n);
+      expect(await fhevm.publicDecryptEuint(FhevmType.euint8, summary.vaultWinnerCodes[2])).to.equal(0n);
+
+      const aliceBal = await decryptPlayerBalances(matchId, alice);
+      const bobBal = await decryptPlayerBalances(matchId, bob);
+
+      expect(aliceBal.loot).to.equal(turn1Vaults.publicVaults[1]);
+      expect(aliceBal.energy).to.equal(60n); // 100 - 40
+      expect(bobBal.loot).to.equal(0n);
+      expect(bobBal.energy).to.equal(90n); // 100 - (20 >> 1)
+
+      // CRITICAL SECURITY INVARIANT: Bob's bid and updated Energy are NOT publicly decryptable and NOT readable by Alice
+      const bobMove = await vaultHeist.getTurnMove(matchId, 1, bob.address);
+      await expectDecryptToFail(() => fhevm.publicDecryptEuint(FhevmType.euint16, bobMove.validBid));
+      await expectDecryptToFail(() => fhevm.publicDecryptEuint(FhevmType.euint16, bobBal.state.encryptedEnergy));
+      await expectDecryptToFail(() =>
+        fhevm.userDecryptEuint(FhevmType.euint16, bobMove.validBid, vaultHeistAddress, alice),
+      );
+      await expectDecryptToFail(() =>
+        fhevm.userDecryptEuint(FhevmType.euint16, bobBal.state.encryptedEnergy, vaultHeistAddress, alice),
+      );
+    });
+
+    it("resolves contested tie (Alice 30 vs Bob 30, no smoke): winnerCode = 0, no loot, both lose half bid (15)", async function () {
+      const matchId = await createActiveMultiplayerMatch();
+
+      await (await submitEncryptedMove(matchId, alice, alice, 2, 30, 0)).wait();
+      await (await submitEncryptedMove(matchId, bob, bob, 2, 30, 0)).wait();
+
+      const winnerV2 = await fhevm.publicDecryptEuint(
+        FhevmType.euint8,
+        await vaultHeist.turnVaultWinnerCode(matchId, 1, 2),
+      );
+      expect(winnerV2).to.equal(0n);
+
+      const aliceBal = await decryptPlayerBalances(matchId, alice);
+      const bobBal = await decryptPlayerBalances(matchId, bob);
+
+      expect(aliceBal.loot).to.equal(0n);
+      expect(bobBal.loot).to.equal(0n);
+      expect(aliceBal.energy).to.equal(85n); // 100 - (30 >> 1)
+      expect(bobBal.energy).to.equal(85n); // 100 - (30 >> 1)
+    });
+
+    it("cancels contested vault on Smoke Bomb (Alice 50 vs Bob 10 + Smoke): winnerCode = 99, 0 loot, 0 Energy lost", async function () {
+      const matchId = await createActiveMultiplayerMatch();
+
+      await (await submitEncryptedMove(matchId, alice, sessionAlice, 2, 50, 0)).wait();
+      await (await submitEncryptedMove(matchId, bob, sessionBob, 2, 10, 1)).wait();
+
+      const winnerV2 = await fhevm.publicDecryptEuint(
+        FhevmType.euint8,
+        await vaultHeist.turnVaultWinnerCode(matchId, 1, 2),
+      );
+      expect(winnerV2).to.equal(99n);
+
+      const aliceBal = await decryptPlayerBalances(matchId, alice);
+      const bobBal = await decryptPlayerBalances(matchId, bob);
+
+      expect(aliceBal.loot).to.equal(0n);
+      expect(bobBal.loot).to.equal(0n);
+      expect(aliceBal.energy).to.equal(100n);
+      expect(bobBal.energy).to.equal(100n);
+    });
+  });
+
+  describe("Timeout Recovery, 5-Turn Settlement & ERC-7984 cLOOT Payouts", function () {
+    it("supports forceResolveExpiredTurn, finalizes after 5 turns, publicly reveals finalScores, and mints matching cLOOT", async function () {
+      const matchId = await createActiveMultiplayerMatch();
+
+      // Cannot force-resolve before turnDeadline
+      await expect(vaultHeist.connect(eve).forceResolveExpiredTurn(matchId)).to.be.revertedWithCustomError(
+        vaultHeist,
+        "TurnNotExpired",
+      );
+
+      // Turn 1: Alice submits Vault 2 (bid 20), Bob stalls past deadline -> Eve force-resolves!
+      // Bob gets default move (Vault 1, bid 0, smoke false), so Alice wins Vault 2 solo and Bob wins Vault 1 solo.
+      const t1Vaults = await vaultHeist.getTurnVaults(matchId, 1);
+      await (await submitEncryptedMove(matchId, alice, sessionAlice, 2, 20, 0)).wait();
+
+      await time.increase(121);
+      await expect(vaultHeist.connect(eve).forceResolveExpiredTurn(matchId))
+        .to.emit(vaultHeist, "TurnForceResolved")
+        .withArgs(matchId, 1, eve.address)
+        .and.to.emit(vaultHeist, "TurnResolved")
+        .withArgs(matchId, 1);
+
+      expect((await vaultHeist.getMatch(matchId)).currentTurn).to.equal(2);
+      const t1Summary = await vaultHeist.getTurnPublicSummary(matchId, 1);
+      expect(await fhevm.publicDecryptEuint(FhevmType.euint8, t1Summary.vaultWinnerCodes[0])).to.equal(2n); // Bob default vault 1
+      expect(await fhevm.publicDecryptEuint(FhevmType.euint8, t1Summary.vaultWinnerCodes[1])).to.equal(1n); // Alice vault 2
+
+      let expectedAliceLoot = t1Vaults.publicVaults[1];
+      let expectedAliceEnergy = 80n;
+      let expectedBobLoot = t1Vaults.publicVaults[0];
+      let expectedBobEnergy = 100n;
+
+      // Turns 2..5: Alice targets Vault 1 (bid 10), Bob targets Vault 2 (bid 15) uncontested
+      for (let turn = 2; turn <= 5; turn++) {
+        const tv = await vaultHeist.getTurnVaults(matchId, turn);
+        await (await submitEncryptedMove(matchId, alice, sessionAlice, 1, 10, 0)).wait();
+
+        const tx = submitEncryptedMove(matchId, bob, sessionBob, 2, 15, 0);
+        if (turn === 5) {
+          await expect(tx)
+            .to.emit(vaultHeist, "TurnResolved")
+            .withArgs(matchId, 5)
+            .and.to.emit(vaultHeist, "MatchFinalized")
+            .withArgs(matchId);
+        } else {
+          await (await tx).wait();
+        }
+
+        expectedAliceLoot += tv.publicVaults[0];
+        expectedAliceEnergy -= 10n;
+        expectedBobLoot += tv.publicVaults[1];
+        expectedBobEnergy -= 15n;
+      }
+
+      const finalMatch = await vaultHeist.getMatch(matchId);
+      expect(finalMatch.status).to.equal(2n); // Finished
+
+      const expectedAliceScore = expectedAliceLoot + expectedAliceEnergy;
+      const expectedBobScore = expectedBobLoot + expectedBobEnergy;
+
+      // Publicly decrypt finalScores via getFinalScores
+      const [players, scores] = await vaultHeist.getFinalScores(matchId);
+      expect(players).to.deep.equal([alice.address, bob.address]);
+
+      const publicAliceScore = await fhevm.publicDecryptEuint(FhevmType.euint32, scores[0]);
+      const publicBobScore = await fhevm.publicDecryptEuint(FhevmType.euint32, scores[1]);
+
+      expect(publicAliceScore).to.equal(expectedAliceScore);
+      expect(publicBobScore).to.equal(expectedBobScore);
+
+      // Verify matching confidential ERC-7984 cLOOT balances minted to Alice and Bob
+      const aliceTokenBalance = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        await lootToken.confidentialBalanceOf(alice.address),
+        lootTokenAddress,
+        alice,
+      );
+      const bobTokenBalance = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        await lootToken.confidentialBalanceOf(bob.address),
+        lootTokenAddress,
+        bob,
+      );
+
+      expect(aliceTokenBalance).to.equal(expectedAliceScore);
+      expect(bobTokenBalance).to.equal(expectedBobScore);
+
+      // Cannot force-resolve after match is Finished
+      await time.increase(200);
+      await expect(vaultHeist.connect(eve).forceResolveExpiredTurn(matchId))
+        .to.be.revertedWithCustomError(vaultHeist, "MatchNotActive")
+        .withArgs(matchId, 2);
+    });
+
+    it("mints confidential cLOOT only to the human player after a 5-turn solo Shadow Bot match", async function () {
+      await (await vaultHeist.connect(alice).createMatch(true, sessionAlice.address)).wait();
+
+      for (let turn = 1; turn <= 5; turn++) {
+        await (await submitEncryptedMove(1n, alice, sessionAlice, 1, 10, 0)).wait();
+      }
+
+      const [players, scores] = await vaultHeist.getFinalScores(1n);
+      expect(players).to.deep.equal([alice.address, SHADOW_BOT_ADDRESS]);
+
+      const aliceFinalScore = await fhevm.publicDecryptEuint(FhevmType.euint32, scores[0]);
+      const botFinalScore = await fhevm.publicDecryptEuint(FhevmType.euint32, scores[1]);
+      expect(aliceFinalScore).to.be.gt(0n);
+      expect(botFinalScore).to.be.gt(0n);
+
+      const aliceTokenBalance = await fhevm.userDecryptEuint(
+        FhevmType.euint64,
+        await lootToken.confidentialBalanceOf(alice.address),
+        lootTokenAddress,
+        alice,
+      );
+      expect(aliceTokenBalance).to.equal(aliceFinalScore);
+      expect(await lootToken.confidentialBalanceOf(SHADOW_BOT_ADDRESS)).to.equal(ethers.ZeroHash);
     });
   });
 });
