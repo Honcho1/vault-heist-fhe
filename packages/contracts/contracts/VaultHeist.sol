@@ -17,60 +17,112 @@ import { HeistMath } from "./libraries/HeistMath.sol";
 
 /**
  * @title VaultHeist
- * @notice Vault Heist FHEVM game contract:
- *         Match state structures, multiplayer lobby, ephemeral session key delegation,
- *         solo Shadow Bot initialization, pre-seeded public/mystery vaults, Scanner gadget,
- *         packed encrypted move submission, homomorphic clamping, Smoke Bomb tracking, and Shadow Bot moves.
+ * @notice Fully Homomorphic Encryption (FHE) multiplayer & solo tactical bidding game built on Zama FHEVM.
+ * @dev Confidentiality Design Architecture:
+ *      1. Hidden Player State & Simultaneous Blind Bidding:
+ *         - Each player's remaining Energy (`euint16`), accumulated Gold (`euint32`), Smoke Bomb stock (`ebool`),
+ *           and submitted turn move (`targetVault`, `validBid`, `validSmoke`) are encrypted end-to-end.
+ *         - Only the owning player (via `FHE.allow`) and the contract (`FHE.allowThis`) hold ACL permission to
+ *           decrypt private balances and moves—eliminating front-running and rival bankroll tracking.
+ *      2. Asymmetric Vault Intelligence:
+ *         - Vaults 1 & 2 (`publicVaults`) are intentionally plaintext common knowledge so players face strategic
+ *           focal points and crowd-anticipation dilemmas.
+ *         - Vault 3 (`mysteryVault`) is generated on-chain with `FHE.randEuint8()` and kept encrypted until either
+ *           a player spends their one-time `Scanner` gadget (granting private `FHE.allow`) or the turn resolves.
+ *      3. Selective Post-Turn & End-of-Match Public Reveals:
+ *         - After each turn resolves, only `turnVaultWinnerCode` (`0`, `1..N`, or `99`) and `revealedMysteryLoot`
+ *           are marked `FHE.makePubliclyDecryptable`. Losing bids, unwinning targets, Smoke Bomb identity, and
+ *           remaining Energy are NEVER revealed mid-match.
+ *         - At match completion (Turn 5), `finalScore` (`euint32`) is marked publicly decryptable for leaderboard
+ *           settlement while matching ERC-7984 `cLOOT` rewards are minted confidentially (`euint64`).
+ *      4. Minimal FHE Bit-Width Hierarchy:
+ *         - Booleans (`ebool`) and small enums/counters (`euint8`) handle targeting, smoke flags, tie counts, and
+ *           winner codes; `euint16` handles Energy, bids, Mystery Vaults, and per-turn loot accumulation; `euint32`
+ *           is reserved for cumulative match loot & final score; `euint64` is cast ONCE per human player at match
+ *           finalization for ERC-7984 token minting.
  */
 contract VaultHeist is ZamaEthereumConfig {
-    /// @notice Confidential cLOOT token rewarded to match winners.
+    /// @notice Confidential cLOOT (ERC-7984) token contract rewarded to human match finishers.
+    /// @dev Public plaintext address: protocol configuration so frontends/relayers can query confidential balances.
     HeistLootToken public immutable lootToken;
 
     /// @notice Total turns per match (1 through 5).
+    /// @dev Public plaintext constant: fixed match length required for deterministic turn lifecycle and UI state.
     uint8 public constant MAX_TURNS = 5;
 
     /// @notice Starting encrypted energy allocated to each player on match start.
+    /// @dev Public plaintext constant: symmetric initial bankroll (100 Energy) known to all participants before Turn 1.
     uint16 public constant STARTING_ENERGY = 100;
 
     /// @notice Minimum and maximum player counts for multiplayer matches.
+    /// @dev Public plaintext constants: lobby matchmaking bounds enforced in cleartext before FHE state initialization.
     uint8 public constant MIN_PLAYERS = 2;
     uint8 public constant MAX_PLAYERS = 4;
 
     /// @notice Sentinel opponent address used in Solo vs. Shadow Bot matches.
+    /// @dev Public plaintext constant: identifies the on-chain automated opponent (excluded from `FHE.allow` & cLOOT mints).
     address public constant SHADOW_BOT_ADDRESS = address(0x000000000000000000000000000000000000B071);
 
-    /// @notice Per-turn timeout safety window.
+    /// @notice Per-turn timeout safety window (120 seconds).
+    /// @dev Public plaintext constant: liveness guarantee allowing permissionless timeout resolution without FHE branching.
     uint256 public constant TURN_TIMEOUT = 120 seconds;
 
-    /// @notice Deterministic public vault ranges (Vault 1: 30..49, Vault 2: 50..75).
+    /// @notice Deterministic public vault ranges (Vault 1: 30..49 Gold, Vault 2: 50..75 Gold).
+    /// @dev Public plaintext constants: Vaults 1 & 2 act as public Schelling focal points in payoff design.
     uint16 public constant PUBLIC_VAULT_1_MIN = 30;
     uint16 public constant PUBLIC_VAULT_1_SPAN = 20;
     uint16 public constant PUBLIC_VAULT_2_MIN = 50;
     uint16 public constant PUBLIC_VAULT_2_SPAN = 26;
 
     /// @notice Encrypted Mystery Vault range (20..109 Gold).
+    /// @dev Public plaintext bounds: distribution range is public, while each turn's sampled realization stays encrypted.
     uint16 public constant MYSTERY_VAULT_MIN = 20;
     uint16 public constant MYSTERY_VAULT_SPAN = 90;
 
     /// @notice Publicly revealed winner code indicating a contested vault was cancelled by Smoke Bomb.
+    /// @dev Public plaintext sentinel: decoded from `turnVaultWinnerCode` off-chain via Zama Relayer SDK (`publicDecrypt`).
     uint8 public constant SMOKE_CANCELLED_CODE = 99;
 
+    /// @notice Public match lifecycle phase used for cleartext state-machine guards without FHE branching.
     enum MatchStatus {
         Waiting,
         Active,
         Finished
     }
 
+    /**
+     * @notice Public match coordination metadata.
+     * @dev Intentionally plaintext so lobbies, turn timers, and participant lists are observable and enforceable on-chain.
+     */
     struct Match {
+        /// @notice Unique 1-based match identifier (`0` indicates non-existent match).
         uint256 id;
+        /// @notice Address of the player who opened the lobby.
         address creator;
+        /// @notice Active turn index (`0` while `Waiting`, `1..MAX_TURNS` while `Active`/`Finished`).
         uint8 currentTurn;
+        /// @notice Lifecycle status (`Waiting`, `Active`, or `Finished`).
         MatchStatus status;
+        /// @notice True for 1v1 solo matches against the on-chain Shadow Bot.
         bool vsShadowBot;
+        /// @notice Unix timestamp after which `forceResolveExpiredTurn` may resolve stalled players.
         uint256 turnDeadline;
+        /// @notice Ordered participant list (`1..N` mapping for `turnVaultWinnerCode`).
         address[] players;
     }
 
+    /**
+     * @notice Per-match player state combining encrypted resource balances with public coordination flags.
+     * @dev Confidentiality rationale:
+     *      - `encryptedEnergy` (`euint16`): Encrypted so rivals cannot infer remaining bid capacity across turns.
+     *      - `encryptedLoot` (`euint32`): Encrypted so rivals cannot calculate exact mid-game standings or bluff thresholds.
+     *      - `scannerUsed` (`bool`): Intentionally public (`ScannerActivated` is observable) to create psychological
+     *        mind games—rivals know *that* a player scanned Vault 3, not *what* they saw or whether they will target it.
+     *      - `smokeBombUsed` (`bool`): Legacy public slot preserved as `false` for ABI stability; real Smoke Bomb
+     *        consumption is tracked confidentially in `hasUsedSmoke` (`ebool`) so rivals never know if a player still
+     *        holds their Smoke Bomb.
+     *      - `joined` (`bool`): Public lobby membership guard.
+     */
     struct PlayerState {
         euint16 encryptedEnergy;
         euint32 encryptedLoot;
@@ -79,17 +131,31 @@ contract VaultHeist is ZamaEthereumConfig {
         bool joined;
     }
 
+    /**
+     * @notice Vault payouts seeded at match start for a single turn.
+     * @dev `publicVaults` (`uint16[2]`) are plaintext focal points; `mysteryVault` (`euint16`) is FHE-encrypted
+     *      and only readable via `activateScanner` (private `FHE.allow`) or post-turn `revealedMysteryLoot`.
+     */
     struct TurnVaults {
         uint16[2] publicVaults;
         euint16 mysteryVault;
     }
 
+    /**
+     * @notice Homomorphically validated player action for a single turn.
+     * @dev All three fields are encrypted (`euint8`, `euint16`, `ebool`) and permitted ONLY to the contract
+     *      and the submitting player, preventing mempool snooping and post-turn bid/bluff leakage.
+     */
     struct EncryptedMove {
         euint8 targetVault;
         euint16 validBid;
         ebool validSmoke;
     }
 
+    /**
+     * @dev Ephemeral in-memory FHE accumulator for resolving a single vault within `_resolveSingleVault`.
+     *      Keeps all intermediate values at minimal widths (`ebool`, `euint8`, `euint16`), avoiding `euint32`/`euint64`.
+     */
     struct VaultResolutionState {
         euint8 visitorCount;
         ebool anySmoke;
@@ -97,71 +163,137 @@ contract VaultHeist is ZamaEthereumConfig {
         euint8 maxBidTieCount;
         ebool isContested;
         ebool heistCancelledBySmoke;
-        euint32 vaultPrize;
+        euint16 vaultPrize;
     }
 
-    /// @notice Auto-incrementing match ID counter (1-indexed so id == 0 means non-existent).
+    /**
+     * @dev Ephemeral per-turn accumulator hoisting zero ciphertexts and aggregating player loot/energy deltas
+     *      in `euint16` across Vaults 1..3 so `euint32` addition runs once per player per turn.
+     */
+    struct TurnResolutionContext {
+        uint256 matchId;
+        uint8 turn;
+        address[] players;
+        euint16[] turnLootEarned;
+        euint16[] turnEnergySpent;
+        euint16 zero16;
+        euint8 zero8;
+    }
+
+    /// @notice Auto-incrementing match ID counter (1-indexed so `id == 0` means non-existent).
+    /// @dev Public plaintext counter for lobby discovery.
     uint256 public nextMatchId = 1;
 
-    /// @notice Match metadata indexed by matchId.
+    /// @notice Match metadata indexed by `matchId`.
+    /// @dev Public coordination state; accessed via `getMatch`.
     mapping(uint256 => Match) internal _matches;
 
-    /// @notice Per-match, per-player encrypted state and gadget usage flags.
+    /// @notice Per-match, per-player encrypted balances and gadget/join flags.
+    /// @dev `encryptedEnergy` and `encryptedLoot` ciphertexts are ACL-restricted to `(contract, player)`.
     mapping(uint256 => mapping(address => PlayerState)) internal _playerStates;
 
-    /// @notice Per-match, per-player encrypted Smoke Bomb consumption flag (hides usage from rivals).
+    /// @notice Per-match, per-player encrypted Smoke Bomb consumption flag.
+    /// @dev Encrypted (`ebool`) rather than public `bool` so rivals cannot deduce whether a player has already
+    ///      spent their Smoke Bomb or whether they were the one who triggered `SMOKE_CANCELLED_CODE` in a contested vault.
     mapping(uint256 => mapping(address => ebool)) public hasUsedSmoke;
 
-    /// @notice Per-match, per-turn (1..MAX_TURNS) public and encrypted mystery vaults.
+    /// @notice Per-match, per-turn (`1..MAX_TURNS`) public and encrypted mystery vaults.
+    /// @dev `mysteryVault` (`euint16`) starts accessible only to `address(this)` until `activateScanner` or turn resolution.
     mapping(uint256 => mapping(uint8 => TurnVaults)) internal _turnVaults;
 
-    /// @notice Per-match, per-turn, per-player encrypted moves.
+    /// @notice Per-match, per-turn, per-player validated encrypted moves.
+    /// @dev Strictly confidential to `(contract, player)`; never made publicly decryptable even after turn resolution.
     mapping(uint256 => mapping(uint8 => mapping(address => EncryptedMove))) internal _turnMoves;
 
-    /// @notice Tracks whether a player has submitted their move for a given match turn.
+    /// @notice Publicly tracks whether a player has submitted their move for a given match turn.
+    /// @dev Public plaintext boolean: required for turn completion detection, duplicate-move prevention, and UI progress.
     mapping(uint256 => mapping(uint8 => mapping(address => bool))) public hasSubmitted;
 
     /// @notice Publicly decryptable per-vault outcome code for each resolved turn (`0` = empty/tie, `1..N` = winner index, `99` = smoke cancelled).
+    /// @dev Selectively revealed via `FHE.makePubliclyDecryptable` on turn resolution; reveals only the vault winner index,
+    ///      never losing visitors, Smoke Bomb initiator, or bid amounts.
     mapping(uint256 => mapping(uint8 => mapping(uint8 => euint8))) public turnVaultWinnerCode;
 
     /// @notice Publicly decryptable Mystery Vault payout revealed after each turn resolves.
+    /// @dev Selectively revealed via `FHE.makePubliclyDecryptable` once the turn completes so players can verify payouts
+    ///      without leaking future turns' Mystery Vaults.
     mapping(uint256 => mapping(uint8 => euint16)) public revealedMysteryLoot;
 
     /// @notice Publicly decryptable end-of-match final score (`encryptedLoot + encryptedEnergy`) per player.
+    /// @dev Kept private throughout Turns 1..5 and selectively revealed only inside `_finalizeMatch` for leaderboard settlement.
     mapping(uint256 => mapping(address => euint32)) public finalScore;
 
     /// @notice Ephemeral session signer delegated by a player wallet.
+    /// @dev Public plaintext mapping required for zero-popup transaction authorization (`_isAuthorizedFor`).
     mapping(address => address) public sessionKeyOf;
 
     /// @notice Reverse lookup from ephemeral session signer back to the player wallet.
+    /// @dev Public plaintext mapping preventing two players from sharing the same session signer.
     mapping(address => address) public playerOfSessionKey;
 
+    /// @notice Emitted when a player registers, rotates, or revokes their ephemeral session key.
+    /// @dev Public coordination event so client apps confirm delegated signing without exposing move contents.
     event SessionKeyUpdated(address indexed player, address indexed previousSessionKey, address indexed newSessionKey);
+
+    /// @notice Emitted when a new Solo or Multiplayer match lobby is created.
     event MatchCreated(uint256 indexed matchId, address indexed creator, bool vsShadowBot);
+
+    /// @notice Emitted when a participant (human or Shadow Bot) joins a match.
     event PlayerJoined(uint256 indexed matchId, address indexed player);
+
+    /// @notice Emitted when a match transitions to `Active` and all 5 turns of vaults are seeded.
     event MatchStarted(uint256 indexed matchId, uint8 currentTurn, uint256 turnDeadline, uint256 playerCount);
+
+    /// @notice Emitted when a player spends their one-time Scanner gadget.
+    /// @dev Intentionally public: rivals observe the scan event without learning the decrypted Mystery Vault payout.
     event ScannerActivated(uint256 indexed matchId, address indexed player, uint8 turn);
+
+    /// @notice Emitted when a player locks in an encrypted move for `turn`.
+    /// @dev Emits zero move details (`targetVault`, `bidAmount`, `useSmokeBomb` remain encrypted in storage).
     event MoveSubmitted(uint256 indexed matchId, uint8 indexed turn, address indexed player);
+
+    /// @notice Emitted once all players have submitted for `turn` and selective reveals are ready for decryption.
     event TurnResolved(uint256 indexed matchId, uint8 indexed turn);
+
+    /// @notice Emitted when `forceResolveExpiredTurn` assigns default moves to stalled players after `turnDeadline`.
     event TurnForceResolved(uint256 indexed matchId, uint8 indexed turn, address indexed caller);
+
+    /// @notice Emitted after Turn 5 resolves, `finalScore` is publicly decryptable, and `cLOOT` rewards are minted.
     event MatchFinalized(uint256 indexed matchId);
 
+    /// @notice Thrown if the constructor receives the zero address for `HeistLootToken`.
     error InvalidLootToken();
+    /// @notice Thrown when trying to register `msg.sender` or `SHADOW_BOT_ADDRESS` as a session key.
     error InvalidSessionKey(address signer);
+    /// @notice Thrown when a session key is already bound to a different player wallet.
     error SessionKeyAlreadyAssigned(address signer);
+    /// @notice Thrown when referencing an unknown `matchId`.
     error MatchNotFound(uint256 matchId);
+    /// @notice Thrown when an operation requires `MatchStatus.Waiting`.
     error MatchNotWaiting(uint256 matchId, MatchStatus currentStatus);
+    /// @notice Thrown when an operation requires `MatchStatus.Active`.
     error MatchNotActive(uint256 matchId, MatchStatus currentStatus);
+    /// @notice Thrown when calling multiplayer-only lobby functions on a solo match.
     error MatchIsSolo(uint256 matchId);
+    /// @notice Thrown when joining a match that already has `MAX_PLAYERS`.
     error MatchFull(uint256 matchId);
+    /// @notice Thrown when a player attempts to join the same match twice.
     error AlreadyJoined(uint256 matchId, address player);
+    /// @notice Thrown when starting a multiplayer match with fewer than `MIN_PLAYERS`.
     error NotEnoughPlayers(uint256 matchId, uint256 currentCount);
+    /// @notice Thrown when `msg.sender` is neither the target player nor their authorized session key.
     error UnauthorizedCaller(uint256 matchId, address caller);
+    /// @notice Thrown when the target address is not a human participant in `matchId`.
     error NotMatchPlayer(uint256 matchId, address caller);
+    /// @notice Thrown when a player tries to activate the one-time Scanner gadget a second time.
     error ScannerAlreadyUsed(uint256 matchId, address player);
+    /// @notice Thrown when a player submits more than one move in the same turn.
     error MoveAlreadySubmitted(uint256 matchId, uint8 turn, address player);
+    /// @notice Thrown when `forceResolveExpiredTurn` is called before `turnDeadline` has passed.
     error TurnNotExpired(uint256 matchId, uint256 turnDeadline, uint256 currentTimestamp);
+    /// @notice Thrown when querying a turn outside `1..MAX_TURNS`.
     error InvalidTurn(uint8 turn);
+    /// @notice Thrown if a caller impersonates or delegates to `SHADOW_BOT_ADDRESS`.
     error ShadowBotNotAllowed();
 
     /**
@@ -421,7 +553,8 @@ contract VaultHeist is ZamaEthereumConfig {
     }
 
     /**
-     * @notice Returns core match metadata and participant list.
+     * @notice Returns core public match metadata and participant list.
+     * @dev Exposes only public lobby/timer coordination fields; zero encrypted handles are returned.
      */
     function getMatch(
         uint256 matchId
@@ -444,6 +577,8 @@ contract VaultHeist is ZamaEthereumConfig {
 
     /**
      * @notice Returns a player's encrypted energy/loot handles and gadget/join status for a match.
+     * @dev Although handles (`bytes32`) are returned by the view getter, FHE ACL guarantees only `(contract, player)`
+     *      can decrypt `encryptedEnergy` and `encryptedLoot` off-chain.
      */
     function getPlayerState(
         uint256 matchId,
@@ -460,6 +595,7 @@ contract VaultHeist is ZamaEthereumConfig {
 
     /**
      * @notice Returns the public vault payouts and encrypted Mystery Vault handle for a given turn (1..5).
+     * @dev `publicVaults` are readable in plaintext; `mysteryVault` is only decryptable by players who called `activateScanner`.
      */
     function getTurnVaults(
         uint256 matchId,
@@ -475,6 +611,7 @@ contract VaultHeist is ZamaEthereumConfig {
 
     /**
      * @notice Returns a player's stored encrypted move handles for a given turn (1..5).
+     * @dev Strictly ACL-restricted to `(contract, player)`; rivals and relayers cannot decrypt these handles.
      */
     function getTurnMove(
         uint256 matchId,
@@ -630,7 +767,13 @@ contract VaultHeist is ZamaEthereumConfig {
             tv.publicVaults[0] = PUBLIC_VAULT_1_MIN + uint16(entropy % PUBLIC_VAULT_1_SPAN);
             tv.publicVaults[1] = PUBLIC_VAULT_2_MIN + uint16((entropy >> 16) % PUBLIC_VAULT_2_SPAN);
 
-            euint16 mystery = FHE.add(FHE.rem(FHE.asEuint16(FHE.randEuint8()), MYSTERY_VAULT_SPAN), MYSTERY_VAULT_MIN);
+            // Compute Mystery Vault in 8-bit scalar FHE arithmetic first (20 + [0..89] = 20..109 <= 255)
+            // before a single cast to euint16, avoiding unnecessary 16-bit FHE rem/add gates.
+            euint8 mystery8 = FHE.add(
+                FHE.rem(FHE.randEuint8(), uint8(MYSTERY_VAULT_SPAN)),
+                uint8(MYSTERY_VAULT_MIN)
+            );
+            euint16 mystery = FHE.asEuint16(mystery8);
             FHE.allowThis(mystery);
             tv.mysteryVault = mystery;
         }
@@ -697,6 +840,12 @@ contract VaultHeist is ZamaEthereumConfig {
     /**
      * @notice Branchless homomorphic turn resolution across Vaults 1, 2, and 3, followed by
      *         selective public reveals and either next-turn advancement or end-of-match settlement.
+     * @dev FHE Efficiency Design:
+     *      - Hoists `zero16` and `zero8` trivial ciphertexts once per turn instead of per vault/player.
+     *      - Accumulates per-turn loot and energy costs in `euint16` across Vaults 1..3, upcasting
+     *        loot to `euint32` only once per player after all 3 vaults resolve (`euint64` is never used here).
+     *      - Grants `FHE.makePubliclyDecryptable` strictly on `turnVaultWinnerCode` and `revealedMysteryLoot`,
+     *        keeping all bids, losing targets, Smoke Bomb usage, and remaining Energy confidential.
      * @param matchId Identifier of the active match being resolved.
      */
     function _resolveTurn(uint256 matchId) internal virtual {
@@ -705,14 +854,26 @@ contract VaultHeist is ZamaEthereumConfig {
         address[] memory players = m.players;
         uint256 playerCount = players.length;
 
+        TurnResolutionContext memory ctx;
+        ctx.matchId = matchId;
+        ctx.turn = resolvedTurn;
+        ctx.players = players;
+        ctx.turnLootEarned = new euint16[](playerCount);
+        ctx.turnEnergySpent = new euint16[](playerCount);
+        ctx.zero16 = FHE.asEuint16(0);
+        ctx.zero8 = FHE.asEuint8(0);
+
         for (uint8 v = 1; v <= 3; ++v) {
-            _resolveSingleVault(matchId, resolvedTurn, v, players);
+            _resolveSingleVault(ctx, v);
         }
 
-        // Refresh ACL permissions once after all 3 vaults have updated every player's encrypted energy & loot.
+        // Apply turn deltas once per player (single euint16 -> euint32 upcast for loot) and refresh ACLs.
         for (uint256 i = 0; i < playerCount; ++i) {
             address p = players[i];
             PlayerState storage ps = _playerStates[matchId][p];
+            ps.encryptedLoot = FHE.add(ps.encryptedLoot, FHE.asEuint32(ctx.turnLootEarned[i]));
+            ps.encryptedEnergy = FHE.sub(ps.encryptedEnergy, ctx.turnEnergySpent[i]);
+
             FHE.allowThis(ps.encryptedEnergy);
             FHE.allowThis(ps.encryptedLoot);
 
@@ -738,51 +899,54 @@ contract VaultHeist is ZamaEthereumConfig {
         }
     }
 
-    function _resolveSingleVault(
-        uint256 matchId,
-        uint8 turn,
-        uint8 vaultId,
-        address[] memory players
-    ) internal {
-        uint256 playerCount = players.length;
+    /**
+     * @dev Resolves one vault (`1..3`) obliviously across all players using minimal FHE bit-widths (`ebool`, `euint8`, `euint16`).
+     *      Avoids `euint32` and `euint64` entirely inside vault resolution loops.
+     */
+    function _resolveSingleVault(TurnResolutionContext memory ctx, uint8 vaultId) internal {
+        uint256 playerCount = ctx.players.length;
         ebool[] memory atVaultArr = new ebool[](playerCount);
         euint16[] memory bidHereArr = new euint16[](playerCount);
 
         VaultResolutionState memory st;
         st.vaultPrize = vaultId <= 2
-            ? FHE.asEuint32(_turnVaults[matchId][turn].publicVaults[vaultId - 1])
-            : FHE.asEuint32(_turnVaults[matchId][turn].mysteryVault);
-        st.visitorCount = FHE.asEuint8(0);
-        st.anySmoke = FHE.asEbool(false);
-        st.maxBid = FHE.asEuint16(0);
+            ? FHE.asEuint16(_turnVaults[ctx.matchId][ctx.turn].publicVaults[vaultId - 1])
+            : _turnVaults[ctx.matchId][ctx.turn].mysteryVault;
 
         // First pass: accumulate visitorCount, anySmoke, and maxBid among visitors at vaultId.
         for (uint256 i = 0; i < playerCount; ++i) {
-            EncryptedMove storage mv = _turnMoves[matchId][turn][players[i]];
-            ebool atVault = FHE.eq(mv.targetVault, FHE.asEuint8(vaultId));
-            euint16 bidHere = FHE.select(atVault, mv.validBid, FHE.asEuint16(0));
+            EncryptedMove storage mv = _turnMoves[ctx.matchId][ctx.turn][ctx.players[i]];
+            ebool atVault = FHE.eq(mv.targetVault, vaultId);
+            euint16 bidHere = FHE.select(atVault, mv.validBid, ctx.zero16);
             ebool smokedHere = FHE.and(atVault, mv.validSmoke);
+            euint8 visitBit = FHE.asEuint8(atVault);
 
             atVaultArr[i] = atVault;
             bidHereArr[i] = bidHere;
 
-            st.visitorCount = FHE.add(st.visitorCount, FHE.select(atVault, FHE.asEuint8(1), FHE.asEuint8(0)));
-            st.anySmoke = FHE.or(st.anySmoke, smokedHere);
-            st.maxBid = FHE.max(st.maxBid, bidHere);
+            if (i == 0) {
+                st.visitorCount = visitBit;
+                st.anySmoke = smokedHere;
+                st.maxBid = bidHere;
+            } else {
+                st.visitorCount = FHE.add(st.visitorCount, visitBit);
+                st.anySmoke = FHE.or(st.anySmoke, smokedHere);
+                st.maxBid = FHE.max(st.maxBid, bidHere);
+            }
         }
 
         // Second pass: count how many visitors at vaultId matched maxBid (for tie detection).
-        st.maxBidTieCount = FHE.asEuint8(0);
         for (uint256 i = 0; i < playerCount; ++i) {
             ebool tiedMax = FHE.and(atVaultArr[i], FHE.eq(bidHereArr[i], st.maxBid));
-            st.maxBidTieCount = FHE.add(st.maxBidTieCount, FHE.select(tiedMax, FHE.asEuint8(1), FHE.asEuint8(0)));
+            euint8 tieBit = FHE.asEuint8(tiedMax);
+            st.maxBidTieCount = i == 0 ? tieBit : FHE.add(st.maxBidTieCount, tieBit);
         }
 
-        st.isContested = FHE.gt(st.visitorCount, FHE.asEuint8(1));
+        st.isContested = FHE.gt(st.visitorCount, 1);
         st.heistCancelledBySmoke = FHE.and(st.isContested, st.anySmoke);
 
-        // Third pass: update each player's encryptedLoot and encryptedEnergy, and track 1-based winner code.
-        euint8 winnerCode = FHE.asEuint8(0);
+        // Third pass: accumulate 16-bit loot/energy deltas and track 1-based winner code.
+        euint8 winnerCode = ctx.zero8;
         for (uint256 i = 0; i < playerCount; ++i) {
             ebool isVaultWinner = HeistMath.computeIsVaultWinner(
                 atVaultArr[i],
@@ -792,32 +956,38 @@ contract VaultHeist is ZamaEthereumConfig {
                 st.heistCancelledBySmoke
             );
 
-            euint32 lootWon = FHE.select(isVaultWinner, st.vaultPrize, FHE.asEuint32(0));
-            euint16 energyCost = HeistMath.computeEnergyCost(
-                atVaultArr[i],
-                st.isContested,
-                st.heistCancelledBySmoke,
-                isVaultWinner,
-                bidHereArr[i]
-            );
-
-            PlayerState storage ps = _playerStates[matchId][players[i]];
-            ps.encryptedLoot = FHE.add(ps.encryptedLoot, lootWon);
-            ps.encryptedEnergy = FHE.sub(ps.encryptedEnergy, energyCost);
+            {
+                euint16 lootWon = FHE.select(isVaultWinner, st.vaultPrize, ctx.zero16);
+                ctx.turnLootEarned[i] = vaultId == 1 ? lootWon : FHE.add(ctx.turnLootEarned[i], lootWon);
+            }
+            {
+                euint16 energyCost = HeistMath.computeEnergyCost(
+                    atVaultArr[i],
+                    st.isContested,
+                    st.heistCancelledBySmoke,
+                    isVaultWinner,
+                    bidHereArr[i],
+                    ctx.zero16
+                );
+                ctx.turnEnergySpent[i] = vaultId == 1 ? energyCost : FHE.add(ctx.turnEnergySpent[i], energyCost);
+            }
 
             winnerCode = FHE.select(isVaultWinner, FHE.asEuint8(uint8(i + 1)), winnerCode);
         }
 
         winnerCode = FHE.select(st.heistCancelledBySmoke, FHE.asEuint8(SMOKE_CANCELLED_CODE), winnerCode);
 
-        turnVaultWinnerCode[matchId][turn][vaultId] = winnerCode;
+        turnVaultWinnerCode[ctx.matchId][ctx.turn][vaultId] = winnerCode;
         FHE.allowThis(winnerCode);
         FHE.makePubliclyDecryptable(winnerCode);
     }
 
     /**
      * @notice Finalizes a completed 5-turn match, reveals each player's final score publicly,
-     *         and mints matching confidential ERC-7984 cLOOT rewards to every human player.
+     *         and mints matching confidential ERC-7984 `cLOOT` rewards to every human player.
+     * @dev Only place in the entire contract where `euint64` is used: a single end-of-match upcast
+     *      per human player for ERC-7984 `mintEncryptedReward`, plus `FHE.allowTransient` for `lootToken`.
+     * @param matchId Identifier of the completed match.
      */
     function _finalizeMatch(uint256 matchId) internal {
         Match storage m = _matches[matchId];
