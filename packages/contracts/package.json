@@ -7,7 +7,9 @@
     "test": "hardhat test",
     "clean": "hardhat clean",
     "typechain": "hardhat typechain",
+    "node": "hardhat node",
     "deploy:local": "hardhat deploy --network localhost",
+    "deploy:localhost": "hardhat deploy --network localhost",
     "deploy:sepolia": "hardhat deploy --network sepolia"
   },
   "dependencies": {
