@@ -10,9 +10,14 @@ import {
   useWatchContractEvent,
   useWriteContract,
 } from "wagmi";
-import { VAULT_HEIST_ABI, type EvmAddress } from "@/lib/contracts";
+import {
+  HEIST_LOOT_TOKEN_ABI,
+  VAULT_HEIST_ABI,
+  type EvmAddress,
+} from "@/lib/contracts";
 import {
   getChainById,
+  getHeistLootTokenAddress,
   getVaultHeistAddress,
   isContractDeployed,
 } from "@/lib/wagmi";
@@ -64,12 +69,19 @@ export interface PlayerEncryptedState {
   joined: boolean;
 }
 
+export interface TurnMoveHandles {
+  targetVaultHandle: Hex;
+  validBidHandle: Hex;
+  validSmokeHandle: Hex;
+}
+
 export interface DecryptedPlayerHud {
   energy: number | null;
   loot: number | null;
   smokeBombUsed: boolean | null;
   scannedTurn: number | null;
   scannedMysteryLoot: number | null;
+  cLootBalance: number | null;
 }
 
 export interface VaultOutcome {
@@ -114,9 +126,12 @@ export interface VaultHeistOnChainSnapshot {
   match: VaultMatch;
   currentTurnVaults: TurnVaultSnapshot | null;
   playerState: PlayerEncryptedState | null;
+  playerStatesByAddress: Record<string, PlayerEncryptedState>;
+  currentTurnMovesByAddress: Record<string, TurnMoveHandles>;
   submittedByPlayer: Record<string, boolean>;
   resolvedTurns: RawResolvedTurnHandles[];
   finalScoreHandles: RawFinalScoreHandles | null;
+  cLootBalanceHandle: Hex | null;
   scannedTurnFromLogs: number | null;
   scannedMysteryHandle: Hex | null;
 }
@@ -265,6 +280,10 @@ export function useVaultHeist(
     () => getVaultHeistAddress(activeChain.id),
     [activeChain.id]
   );
+  const heistLootTokenAddress = useMemo(
+    () => getHeistLootTokenAddress(activeChain.id),
+    [activeChain.id]
+  );
   const isDeployed = isContractDeployed(vaultHeistAddress);
 
   const session = useSessionSigner();
@@ -282,6 +301,7 @@ export function useVaultHeist(
     smokeBombUsed: null,
     scannedTurn: null,
     scannedMysteryLoot: null,
+    cLootBalance: null,
   });
   const [decryptedTurns, setDecryptedTurns] = useState<
     Record<number, DecryptedTurnSummary>
@@ -315,6 +335,7 @@ export function useVaultHeist(
       smokeBombUsed: null,
       scannedTurn: null,
       scannedMysteryLoot: null,
+      cLootBalance: null,
     });
     setDecryptedTurns({});
     setFinalScores(null);
@@ -391,31 +412,64 @@ export function useVaultHeist(
               )
           : Promise.resolve(null);
 
-      const playerStatePromise =
-        isPlayer && address
-          ? Promise.all([
-              publicClient.readContract({
-                address: vaultHeistAddress,
-                abi: VAULT_HEIST_ABI,
-                functionName: "getPlayerState",
-                args: [matchId, address],
-              }),
-              publicClient.readContract({
-                address: vaultHeistAddress,
-                abi: VAULT_HEIST_ABI,
-                functionName: "hasUsedSmoke",
-                args: [matchId, address],
-              }),
-            ]).then(
-              ([ps, smokeHandle]): PlayerEncryptedState => ({
-                encryptedEnergyHandle: ps[0],
-                encryptedLootHandle: ps[1],
-                scannerUsed: ps[2],
-                joined: ps[4],
-                hasUsedSmokeHandle: smokeHandle,
+      const playerStatesPromise = Promise.all(
+        match.players.map(async (playerAddr) => {
+          const [ps, smokeHandle] = await Promise.all([
+            publicClient.readContract({
+              address: vaultHeistAddress,
+              abi: VAULT_HEIST_ABI,
+              functionName: "getPlayerState",
+              args: [matchId, playerAddr],
+            }),
+            publicClient.readContract({
+              address: vaultHeistAddress,
+              abi: VAULT_HEIST_ABI,
+              functionName: "hasUsedSmoke",
+              args: [matchId, playerAddr],
+            }),
+          ]);
+          const state: PlayerEncryptedState = {
+            encryptedEnergyHandle: ps[0],
+            encryptedLootHandle: ps[1],
+            scannerUsed: ps[2],
+            joined: ps[4],
+            hasUsedSmokeHandle: smokeHandle,
+          };
+          return [playerAddr.toLowerCase(), state] as const;
+        })
+      ).then((entries) => Object.fromEntries(entries));
+
+      const currentTurnMovesPromise =
+        match.currentTurn >= 1
+          ? Promise.all(
+              match.players.map(async (playerAddr) => {
+                const mv = await publicClient.readContract({
+                  address: vaultHeistAddress,
+                  abi: VAULT_HEIST_ABI,
+                  functionName: "getTurnMove",
+                  args: [matchId, match.currentTurn, playerAddr],
+                });
+                const handles: TurnMoveHandles = {
+                  targetVaultHandle: mv[0],
+                  validBidHandle: mv[1],
+                  validSmokeHandle: mv[2],
+                };
+                return [playerAddr.toLowerCase(), handles] as const;
               })
-            )
-          : Promise.resolve(null);
+            ).then((entries) => Object.fromEntries(entries))
+          : Promise.resolve<Record<string, TurnMoveHandles>>({});
+
+      const cLootBalancePromise =
+        address && isContractDeployed(heistLootTokenAddress)
+          ? publicClient
+              .readContract({
+                address: heistLootTokenAddress,
+                abi: HEIST_LOOT_TOKEN_ABI,
+                functionName: "confidentialBalanceOf",
+                args: [address],
+              })
+              .catch(() => null)
+          : Promise.resolve<Hex | null>(null);
 
       const submissionsPromise =
         match.status === 1 && match.currentTurn >= 1
@@ -490,17 +544,26 @@ export function useVaultHeist(
 
       const [
         currentTurnVaults,
-        playerState,
+        playerStatesByAddress,
+        currentTurnMovesByAddress,
         submittedByPlayer,
         resolvedTurns,
         finalScoreHandles,
+        cLootBalanceHandle,
       ] = await Promise.all([
         currentTurnVaultsPromise,
-        playerStatePromise,
+        playerStatesPromise,
+        currentTurnMovesPromise,
         submissionsPromise,
         resolvedTurnsPromise,
         finalScoresPromise,
+        cLootBalancePromise,
       ]);
+
+      const playerState =
+        isPlayer && address
+          ? (playerStatesByAddress[address.toLowerCase()] ?? null)
+          : null;
 
       let scannedTurnFromLogs: number | null = scannedTurnLocalRef.current;
       let scannedMysteryHandle: Hex | null = null;
@@ -551,9 +614,12 @@ export function useVaultHeist(
         match,
         currentTurnVaults,
         playerState,
+        playerStatesByAddress,
+        currentTurnMovesByAddress,
         submittedByPlayer,
         resolvedTurns,
         finalScoreHandles,
+        cLootBalanceHandle,
         scannedTurnFromLogs,
         scannedMysteryHandle,
       };
@@ -582,6 +648,18 @@ export function useVaultHeist(
     address: vaultHeistAddress,
     abi: VAULT_HEIST_ABI,
     eventName: "TurnResolved",
+    enabled: watchEnabled,
+    onLogs(logs) {
+      if (logs.some((log) => log.args.matchId === matchId)) {
+        invalidateMatch();
+      }
+    },
+  });
+
+  useWatchContractEvent({
+    address: vaultHeistAddress,
+    abi: VAULT_HEIST_ABI,
+    eventName: "TurnForceResolved",
     enabled: watchEnabled,
     onLogs(logs) {
       if (logs.some((log) => log.args.matchId === matchId)) {
@@ -829,6 +907,16 @@ export function useVaultHeist(
           contractAddress: vaultHeistAddress,
         });
       }
+      if (
+        targetSnapshot.cLootBalanceHandle &&
+        !isZeroHandle(targetSnapshot.cLootBalanceHandle) &&
+        isContractDeployed(heistLootTokenAddress)
+      ) {
+        requests.push({
+          handle: targetSnapshot.cLootBalanceHandle,
+          contractAddress: heistLootTokenAddress,
+        });
+      }
 
       if (requests.length === 0) {
         return null;
@@ -856,6 +944,9 @@ export function useVaultHeist(
           ps.scannerUsed && mysteryHandle
             ? readClearNumber(clearValues, mysteryHandle)
             : null,
+        cLootBalance: targetSnapshot.cLootBalanceHandle
+          ? readClearNumber(clearValues, targetSnapshot.cLootBalanceHandle)
+          : null,
       };
 
       if (activeMatchKeyRef.current === capturedMatchKey) {
@@ -867,12 +958,13 @@ export function useVaultHeist(
           scannedTurn: nextHud.scannedTurn ?? prev.scannedTurn,
           scannedMysteryLoot:
             nextHud.scannedMysteryLoot ?? prev.scannedMysteryLoot,
+          cLootBalance: nextHud.cLootBalance ?? prev.cLootBalance,
         }));
       }
 
       return nextHud;
     },
-    [address, isConnected, vaultHeistAddress, relayer]
+    [address, isConnected, vaultHeistAddress, heistLootTokenAddress, relayer]
   );
 
   // Automatically decrypt public round summaries whenever a turn resolves on-chain.
@@ -1377,10 +1469,16 @@ export function useVaultHeist(
   return {
     matchId,
     vaultHeistAddress,
+    heistLootTokenAddress,
     isDeployed,
     match: snapshot?.match ?? null,
     currentTurnVaults: snapshot?.currentTurnVaults ?? null,
     playerState: snapshot?.playerState ?? null,
+    playerStatesByAddress: snapshot?.playerStatesByAddress ?? {},
+    currentTurnMovesByAddress: snapshot?.currentTurnMovesByAddress ?? {},
+    resolvedTurnsRaw: snapshot?.resolvedTurns ?? [],
+    finalScoreHandles: snapshot?.finalScoreHandles ?? null,
+    cLootBalanceHandle: snapshot?.cLootBalanceHandle ?? null,
     submittedByPlayer: snapshot?.submittedByPlayer ?? {},
     isPlayerInMatch,
     hasPlayerSubmitted,
