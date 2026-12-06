@@ -1,14 +1,10 @@
 "use client";
 
-import { use, useMemo } from "react";
+import { use } from "react";
 import Link from "next/link";
-import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Bot, Lock, Shield, Users } from "lucide-react";
-import { useChainId, usePublicClient } from "wagmi";
 import { HeistHeader } from "@/components/HeistHeader";
-import { useSessionSigner } from "@/hooks/useSessionSigner";
-import { VAULT_HEIST_ABI } from "@/lib/contracts";
-import { getChainById, getVaultHeistAddress, isContractDeployed } from "@/lib/wagmi";
+import { useVaultHeist } from "@/hooks/useVaultHeist";
 
 export default function MatchBriefingPage({
   params,
@@ -16,76 +12,16 @@ export default function MatchBriefingPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
-  const chainId = useChainId();
-  const activeChain = getChainById(chainId);
-  const publicClient = usePublicClient({ chainId: activeChain.id });
-  const vaultHeistAddress = getVaultHeistAddress(activeChain.id);
-  const isDeployed = isContractDeployed(vaultHeistAddress);
-  const session = useSessionSigner();
-
-  const matchId = useMemo(() => {
-    try {
-      const parsed = BigInt(id);
-      return parsed > 0n ? parsed : null;
-    } catch {
-      return null;
-    }
-  }, [id]);
-
-  const matchQuery = useQuery({
-    queryKey: ["vault-match-briefing", activeChain.id, vaultHeistAddress, id],
-    enabled: Boolean(publicClient && isDeployed && matchId !== null),
-    queryFn: async () => {
-      if (!publicClient || matchId === null) return null;
-      const m = await publicClient.readContract({
-        address: vaultHeistAddress,
-        abi: VAULT_HEIST_ABI,
-        functionName: "getMatch",
-        args: [matchId],
-      });
-      return {
-        id: m[0],
-        creator: m[1],
-        currentTurn: Number(m[2]),
-        status: Number(m[3]),
-        vsShadowBot: m[4],
-        turnDeadline: m[5],
-        players: m[6],
-      };
-    },
-  });
-
-  const vaultsQuery = useQuery({
-    queryKey: [
-      "vault-match-vaults",
-      activeChain.id,
-      vaultHeistAddress,
-      id,
-      matchQuery.data?.currentTurn,
-    ],
-    enabled: Boolean(
-      publicClient &&
-        isDeployed &&
-        matchId !== null &&
-        matchQuery.data &&
-        matchQuery.data.currentTurn >= 1
-    ),
-    queryFn: async () => {
-      if (!publicClient || matchId === null || !matchQuery.data) return null;
-      const v = await publicClient.readContract({
-        address: vaultHeistAddress,
-        abi: VAULT_HEIST_ABI,
-        functionName: "getTurnVaults",
-        args: [matchId, matchQuery.data.currentTurn],
-      });
-      return {
-        publicVaults: v[0],
-        mysteryVaultHandle: v[1],
-      };
-    },
-  });
-
-  const match = matchQuery.data;
+  const {
+    matchId,
+    isDeployed,
+    match,
+    currentTurnVaults,
+    isLoading,
+    executionStatusLabel,
+    relayer,
+    session,
+  } = useVaultHeist(id);
 
   return (
     <div className="heist-grid-bg min-h-screen">
@@ -115,7 +51,14 @@ export default function MatchBriefingPage({
               </h1>
             </div>
 
-            <div className="flex items-center gap-2 font-mono text-xs">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+              <span className="rounded-lg border border-slate-700 bg-obsidian-950/85 px-3 py-1.5 text-slate-300">
+                {relayer.isReady
+                  ? "FHE RELAYER ONLINE"
+                  : relayer.isInitializing
+                    ? "INITIALIZING FHE..."
+                    : "FHE RELAYER STANDBY"}
+              </span>
               <span className="rounded-lg border border-cipher-500/40 bg-cipher-500/10 px-3 py-1.5 text-cipher-400">
                 {session.useSessionKey && session.isSessionAuthorizedOnChain
                   ? "SESSION KEY ARMED"
@@ -124,13 +67,19 @@ export default function MatchBriefingPage({
             </div>
           </div>
 
+          {executionStatusLabel && (
+            <div className="mt-4 rounded-xl border border-cipher-500/40 bg-cipher-500/10 px-4 py-2.5 font-mono text-xs text-cipher-300">
+              {executionStatusLabel}
+            </div>
+          )}
+
           {!isDeployed || matchId === null ? (
             <p className="mt-6 font-mono text-sm text-slate-400">
               {matchId === null
                 ? "Invalid match ID."
                 : "VaultHeist contract is not deployed on this network yet."}
             </p>
-          ) : matchQuery.isLoading ? (
+          ) : isLoading ? (
             <div className="mt-6 h-32 animate-pulse rounded-2xl border border-slate-800 bg-obsidian-950/70" />
           ) : !match ? (
             <p className="mt-6 font-mono text-sm text-slate-400">
@@ -171,12 +120,12 @@ export default function MatchBriefingPage({
                 </div>
               </div>
 
-              {vaultsQuery.data && (
+              {currentTurnVaults && (
                 <div className="grid gap-4 sm:grid-cols-3">
                   <div className="rounded-2xl border border-slate-800 bg-obsidian-950/85 p-5">
                     <div className="font-mono text-xs text-slate-400">VAULT 01</div>
                     <div className="mt-2 font-display text-2xl font-bold text-vault-400">
-                      {vaultsQuery.data.publicVaults[0]} Gold
+                      {currentTurnVaults.publicVaults[0]} Gold
                     </div>
                     <p className="mt-1 font-mono text-[11px] text-slate-400">
                       Public Target
@@ -186,7 +135,7 @@ export default function MatchBriefingPage({
                   <div className="rounded-2xl border border-slate-800 bg-obsidian-950/85 p-5">
                     <div className="font-mono text-xs text-slate-400">VAULT 02</div>
                     <div className="mt-2 font-display text-2xl font-bold text-vault-400">
-                      {vaultsQuery.data.publicVaults[1]} Gold
+                      {currentTurnVaults.publicVaults[1]} Gold
                     </div>
                     <p className="mt-1 font-mono text-[11px] text-slate-400">
                       Public Target
@@ -202,7 +151,7 @@ export default function MatchBriefingPage({
                       [ENCRYPTED]
                     </div>
                     <p className="mt-1 truncate font-mono text-[11px] text-cipher-400/80">
-                      Handle: {vaultsQuery.data.mysteryVaultHandle}
+                      Handle: {currentTurnVaults.mysteryVaultHandle}
                     </p>
                   </div>
                 </div>
@@ -212,7 +161,8 @@ export default function MatchBriefingPage({
                 <Shield className="h-4 w-4 shrink-0 text-cipher-400" />
                 <span>
                   Turn bidding board, Scanner FHE decryption, and Shadow Bot round
-                  resolution connect here using <code className="text-cipher-400">useSessionSigner</code>.
+                  resolution are wired via <code className="text-cipher-400">useVaultHeist</code> and{" "}
+                  <code className="text-cipher-400">useFheRelayer</code>.
                 </span>
               </div>
             </div>
