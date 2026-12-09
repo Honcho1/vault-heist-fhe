@@ -3,12 +3,12 @@
 
 export type EvmAddress = `0x${string}`;
 
-export const CHAIN_ID = 31337 as const;
+export const CHAIN_ID = 11155111 as const;
 export const DEPLOYED_CHAIN_ID = CHAIN_ID;
-export const DEPLOYED_NETWORK = "localhost" as const;
+export const DEPLOYED_NETWORK = "sepolia" as const;
 
-export const HEIST_LOOT_TOKEN_ADDRESS = "0x0000000000000000000000000000000000000000" as const satisfies EvmAddress;
-export const VAULT_HEIST_ADDRESS = "0x0000000000000000000000000000000000000000" as const satisfies EvmAddress;
+export const HEIST_LOOT_TOKEN_ADDRESS = "0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9" as const satisfies EvmAddress;
+export const VAULT_HEIST_ADDRESS = "0xE490B54f3B1747CB222d436f376b23816FBe54B3" as const satisfies EvmAddress;
 
 export const CONTRACT_ADDRESSES = {
   chainId: CHAIN_ID,
@@ -23,8 +23,8 @@ export const DEPLOYMENTS = {
     VaultHeist: "0x0000000000000000000000000000000000000000" as EvmAddress,
   },
   11155111: {
-    HeistLootToken: "0x0000000000000000000000000000000000000000" as EvmAddress,
-    VaultHeist: "0x0000000000000000000000000000000000000000" as EvmAddress,
+    HeistLootToken: "0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9" as EvmAddress,
+    VaultHeist: "0xE490B54f3B1747CB222d436f376b23816FBe54B3" as EvmAddress,
   },
 } as const;
 

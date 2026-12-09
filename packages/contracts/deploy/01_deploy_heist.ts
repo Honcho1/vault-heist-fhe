@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { DeployFunction } from "hardhat-deploy/types";
+import type { HardhatEthersSigner } from "@nomicfoundation/hardhat-ethers/signers";
+import type { DeployFunction, DeploymentSubmission, Receipt } from "hardhat-deploy/types";
 import type { HardhatRuntimeEnvironment } from "hardhat/types";
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
@@ -8,6 +9,120 @@ const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 interface DeploymentAddresses {
   HeistLootToken: string;
   VaultHeist: string;
+}
+
+interface DeployedContractInfo {
+  address: string;
+  newlyDeployed: boolean;
+}
+
+function normalizeArg(value: unknown): unknown {
+  if (typeof value === "string" && /^0x[a-fA-F0-9]{40}$/.test(value)) {
+    return value.toLowerCase();
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (Array.isArray(value)) {
+    return value.map(normalizeArg);
+  }
+  return value;
+}
+
+/**
+ * Deploys (or reuses an identical on-chain deployment of) `name` using Hardhat's native Ethers v6
+ * `ContractFactory` and persists standard `hardhat-deploy` metadata via `deployments.save(...)`.
+ *
+ * Avoids `hardhat-deploy@0.14.1`'s internal Ethers v5 `deployments.deploy(...)` path, which sets
+ * `customData: undefined` on non-zkSync deployment transactions and fails Ethers v5
+ * `JsonRpcProvider.hexlifyTransaction` property validation (`invalid object key - customData`).
+ */
+async function deployOrReuseContract(
+  hre: HardhatRuntimeEnvironment,
+  name: string,
+  signer: HardhatEthersSigner,
+  args: unknown[],
+  waitConfirmations: number,
+): Promise<DeployedContractInfo> {
+  const { deployments, ethers } = hre;
+  const extendedArtifact = await deployments.getExtendedArtifact(name);
+  const existing = await deployments.getOrNull(name);
+
+  if (existing?.address) {
+    const sameBytecode = existing.bytecode === extendedArtifact.bytecode;
+    const sameArgs =
+      JSON.stringify((existing.args ?? []).map(normalizeArg)) === JSON.stringify(args.map(normalizeArg));
+
+    if (sameBytecode && sameArgs) {
+      const onChainCode = await ethers.provider.getCode(existing.address);
+      if (onChainCode && onChainCode !== "0x" && onChainCode !== "0x0") {
+        const checksumAddress = ethers.getAddress(existing.address);
+        console.log(`reusing "${name}" at ${checksumAddress}`);
+        return {
+          address: checksumAddress,
+          newlyDeployed: false,
+        };
+      }
+    }
+  }
+
+  console.log(`deploying "${name}"...`);
+  const factory = await ethers.getContractFactory(name, signer);
+  const contract = await factory.deploy(...args);
+  const deployTx = contract.deploymentTransaction();
+
+  if (!deployTx) {
+    throw new Error(`Deployment transaction was not created for "${name}".`);
+  }
+
+  console.log(
+    `  tx: ${deployTx.hash} (waiting for ${waitConfirmations} confirmation${waitConfirmations === 1 ? "" : "s"})...`,
+  );
+  const receipt = await deployTx.wait(waitConfirmations);
+  if (!receipt || receipt.status !== 1) {
+    throw new Error(`Deployment of "${name}" failed in transaction ${deployTx.hash}.`);
+  }
+
+  const address = ethers.getAddress(await contract.getAddress());
+  const formattedReceipt: Receipt = {
+    from: receipt.from,
+    to: receipt.to ?? undefined,
+    contractAddress: address,
+    transactionHash: receipt.hash,
+    blockHash: receipt.blockHash,
+    blockNumber: receipt.blockNumber,
+    transactionIndex: receipt.index,
+    cumulativeGasUsed: receipt.cumulativeGasUsed.toString(),
+    gasUsed: receipt.gasUsed.toString(),
+    logsBloom: receipt.logsBloom,
+    status: receipt.status ?? 1,
+    logs: receipt.logs.map((log) => ({
+      blockNumber: log.blockNumber,
+      blockHash: log.blockHash,
+      transactionHash: log.transactionHash,
+      transactionIndex: log.transactionIndex,
+      logIndex: log.index,
+      removed: log.removed,
+      address: log.address,
+      topics: [...log.topics],
+      data: log.data,
+    })),
+  };
+
+  const submission: DeploymentSubmission = {
+    ...extendedArtifact,
+    address,
+    args,
+    transactionHash: receipt.hash,
+    receipt: formattedReceipt,
+  };
+  await deployments.save(name, submission);
+
+  console.log(`"${name}" deployed at ${address} with ${receipt.gasUsed.toString()} gas`);
+  return {
+    address,
+    newlyDeployed: true,
+  };
 }
 
 function readExistingDeployments(outputPath: string): Record<number, DeploymentAddresses> {
@@ -38,15 +153,19 @@ function readExistingDeployments(outputPath: string): Record<number, DeploymentA
 }
 
 const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
-  const { deployments, getNamedAccounts, artifacts, network, ethers } = hre;
-  const { deploy, execute, read } = deployments;
-  const { deployer } = await getNamedAccounts();
+  const { getNamedAccounts, artifacts, network, ethers } = hre;
+  const namedAccounts = await getNamedAccounts();
+  const fallbackSigner = (await ethers.getSigners())[0];
+  const deployerAccount = namedAccounts.deployer ?? fallbackSigner?.address;
 
-  if (!deployer) {
+  if (!deployerAccount) {
     throw new Error(
       `No deployer account configured for network "${network.name}". Check PRIVATE_KEY in packages/contracts/.env.`,
     );
   }
+
+  const deployerSigner = await ethers.getSigner(deployerAccount);
+  const deployer = deployerSigner.address;
 
   const chainId = Number(network.config.chainId ?? (await ethers.provider.getNetwork()).chainId);
   const waitConfirmations = network.name === "sepolia" ? 2 : 1;
@@ -55,30 +174,41 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
   console.log(`[VaultHeist Deploy] Deployer: ${deployer}`);
 
   // 1. Deploy HeistLootToken(initialOwner)
-  const heistLootToken = await deploy("HeistLootToken", {
-    from: deployer,
-    args: [deployer],
-    log: true,
+  const heistLootToken = await deployOrReuseContract(
+    hre,
+    "HeistLootToken",
+    deployerSigner,
+    [deployer],
     waitConfirmations,
-  });
+  );
 
   // 2. Deploy VaultHeist(heistLootTokenAddress)
-  const vaultHeist = await deploy("VaultHeist", {
-    from: deployer,
-    args: [heistLootToken.address],
-    log: true,
+  const vaultHeist = await deployOrReuseContract(
+    hre,
+    "VaultHeist",
+    deployerSigner,
+    [heistLootToken.address],
     waitConfirmations,
-  });
+  );
 
   // 3. Authorize VaultHeist as the sole gameMinter on HeistLootToken
-  const currentMinter = (await read("HeistLootToken", "gameMinter")) as string;
+  const heistLootTokenContract = await ethers.getContractAt(
+    "HeistLootToken",
+    heistLootToken.address,
+    deployerSigner,
+  );
+  const currentMinter = await heistLootTokenContract.gameMinter();
   if (currentMinter.toLowerCase() !== vaultHeist.address.toLowerCase()) {
-    await execute(
-      "HeistLootToken",
-      { from: deployer, log: true, waitConfirmations },
-      "setGameMinter",
-      vaultHeist.address,
+    console.log(`executing HeistLootToken.setGameMinter(${vaultHeist.address})...`);
+    const setMinterTx = await heistLootTokenContract.setGameMinter(vaultHeist.address);
+    console.log(
+      `  tx: ${setMinterTx.hash} (waiting for ${waitConfirmations} confirmation${waitConfirmations === 1 ? "" : "s"})...`,
     );
+    const setMinterReceipt = await setMinterTx.wait(waitConfirmations);
+    if (!setMinterReceipt || setMinterReceipt.status !== 1) {
+      throw new Error(`HeistLootToken.setGameMinter failed in transaction ${setMinterTx.hash}.`);
+    }
+    console.log(`HeistLootToken.setGameMinter confirmed with ${setMinterReceipt.gasUsed.toString()} gas`);
   } else {
     console.log(`HeistLootToken.gameMinter already set to ${vaultHeist.address}`);
   }
