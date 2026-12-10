@@ -1,11 +1,46 @@
 # Vault Heist — Confidential FHE Tactical Bidding Game
 
-> **Zama Developer Program / Season 5 Submission**  
-> Built on **Zama fhEVM** (`@fhevm/solidity` + `@zama-fhe/relayer-sdk`) and **OpenZeppelin Confidential Contracts** (`ERC7984`).
+> **Zama Developer Program / Season 5 Submission** — Built on **Zama fhEVM** (`@fhevm/solidity` + `@zama-fhe/relayer-sdk`) and **OpenZeppelin Confidential Contracts** (`ERC7984`).
+>
+> **Ethereum Sepolia Deployment:** Both smart contracts are deployed and source-code verified on Etherscan — jump to [Verified Sepolia Deployment](#verified-sepolia-deployment).
 
 Vault Heist is a simultaneous blind-bidding strategy game for **1–4 players** (including an instant **Solo vs. On-Chain FHE Shadow Bot** mode). Across **5 turns**, operatives allocate a secret **100 Encrypted Energy** reserve across **3 vaults**—two public Schelling focal-point vaults and one **on-chain FHE-encrypted Mystery Vault**—while wielding a one-time **Scanner** gadget and a one-time **Smoke Bomb** bluff.
 
 Unlike commit-reveal games, **bids, targets, Smoke Bomb usage, and remaining Energy stay encrypted across all 5 turns**—never revealed mid-match to rivals, observers, or mempool sniffers.
+
+---
+
+## Verified Sepolia Deployment
+
+### Network & Deployment Status
+
+- **Network:** Ethereum Sepolia Testnet
+- **Chain ID:** `11155111`
+- **Block Explorer:** [https://sepolia.etherscan.io/](https://sepolia.etherscan.io/)
+- **Deployment Status:** Successfully deployed
+- **Source Code Verification:** Both contracts successfully verified on Etherscan *(source-code verification confirms that published Solidity sources match deployed bytecode; it is not a security audit)*
+
+### Deployed Contracts
+
+| Contract | Address | Verified Source Code | Deployment Transaction | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| **HeistLootToken** (`cLOOT`) | `0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9` | [Verified Source](https://sepolia.etherscan.io/address/0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9#code) | [`0xff6577...d509c0`](https://sepolia.etherscan.io/tx/0xff65774fc0483c95e1cd814106c20244d2a34b44c80d004187be1bde4dd509c0) | ERC-7984 confidential reward token (`cLOOT`) used by Vault Heist to mint encrypted match payouts. |
+| **VaultHeist** | `0xE490B54f3B1747CB222d436f376b23816FBe54B3` | [Verified Source](https://sepolia.etherscan.io/address/0xE490B54f3B1747CB222d436f376b23816FBe54B3#code) | [`0x5e0422...9b9240`](https://sepolia.etherscan.io/tx/0x5e0422b656575b94fc128092a9670dfea4430243565b83b12c9850d5e69b9240) | Core FHE game contract managing solo/multiplayer match lobbies, session-key delegation, encrypted move validation & clamping, on-chain Shadow Bot moves, branchless vault resolution, selective public reveals, turn-timeout recovery, and end-of-match `cLOOT` minting. |
+
+### Game Minter Authorization
+
+- `VaultHeist` (`0xE490B54f3B1747CB222d436f376b23816FBe54B3`) is authorized as the sole `gameMinter` on `HeistLootToken` (`0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9`) via `setGameMinter`.
+- **Authorization Transaction:** [`0x47d97e4f46e420ab64b818fecd3c0e8f44feec6a3518c284e51136a5ac12f296`](https://sepolia.etherscan.io/tx/0x47d97e4f46e420ab64b818fecd3c0e8f44feec6a3518c284e51136a5ac12f296)
+
+### Current Milestone Status
+
+- **Completed:**
+  - Smart contract test suite verified locally (`npm run test:contracts` — all **33** Hardhat mock FHEVM unit and integration tests passing).
+  - `HeistLootToken` and `VaultHeist` deployed to Ethereum Sepolia, `gameMinter` configured, and typed ABIs/addresses exported to `packages/frontend/src/lib/contracts.ts`.
+  - Both deployed contracts source-code verified on Sepolia Etherscan.
+- **Remaining:**
+  - Hosted production frontend deployment (the Next.js frontend currently runs locally against the verified Sepolia contracts).
+  - Live end-to-end interactive Sepolia gameplay validation through the frontend.
 
 ---
 
@@ -48,6 +83,15 @@ Unlike commit-reveal games, **bids, targets, Smoke Bomb usage, and remaining Ene
 | `turnVaultWinnerCode` & `revealedMysteryLoot` | `euint8[3]`, `euint16` | `FHE.makePubliclyDecryptable` on turn end | Selective reveal via `publicDecrypt`: only winner index (`0`, `1..N`, `99`) and settled Vault 3 Gold are disclosed. |
 | `finalScore` | `euint32` | `FHE.makePubliclyDecryptable` on Turn 5 | Publicly settles the Endgame Leaderboard without exposing turn-by-turn move history. |
 | `cLOOT` Token Balance (`HeistLootToken`) | `euint64` (`ERC7984`) | Owner ACL via OpenZeppelin `ERC7984` | Match payout minted confidentially (`mintEncryptedReward`), decrypted privately by the holder. |
+| Coordination & Public Game State (`Match`, `publicVaults`, `scannerUsed`, `hasSubmitted`, `sessionKeyOf`) | Plaintext (`uint*`, `bool`, `address`) | Public on-chain storage & events | Intentionally plaintext for lobby matchmaking, `120s` timeout liveness, focal-point Vaults 1 & 2, public `ScannerActivated` mind games, and session-key authorization. |
+
+### Contract Interaction & Confidential ERC-7984 Settlement
+
+Both deployed contracts inherit `ZamaEthereumConfig` to bind to Zama's Sepolia FHEVM coprocessor configuration:
+
+1. **Immutable Token Link & Minter Guard:** `VaultHeist` stores `HeistLootToken` as an `immutable lootToken` constructor parameter. `HeistLootToken` inherits OpenZeppelin `ERC7984` and `Ownable2Step`, restricting reward minting via `onlyGameMinter` to the authorized `VaultHeist` address configured by `setGameMinter`.
+2. **Homomorphic Turn Engine (`VaultHeist` + `HeistMath`):** Players submit encrypted `targetVault` (`externalEuint8`), `bidAmount` (`externalEuint16`), and `useSmokeBomb` (`externalEuint8`) inputs with a ZKPoK `inputProof`. `VaultHeist` validates and clamps inputs via `HeistMath` (`FHE.fromExternal`, `FHE.min`, `FHE.select`), generates Solo Shadow Bot moves on-chain with `FHE.randEuint8()`, resolves all three vaults branchlessly, updates `encryptedEnergy` and `encryptedLoot`, and marks only `turnVaultWinnerCode` and `revealedMysteryLoot` publicly decryptable.
+3. **Cross-Contract Confidential Minting:** On Turn 5 finalization (`_finalizeMatch`), `VaultHeist` computes each player's `finalScore = encryptedLoot + encryptedEnergy` (`euint32`), marks it publicly decryptable for leaderboard settlement, upcasts each human player's score once to `euint64`, grants one-transaction ACL access via `FHE.allowTransient(reward64, address(lootToken))`, and calls `lootToken.mintEncryptedReward(player, reward64)`. `HeistLootToken` verifies both caller and token ACL permissions (`FHE.isAllowed`) before calling ERC-7984 `_mint`, keeping each holder's `cLOOT` balance encrypted under ERC-7984 ACL rules.
 
 ### Why Commit-Reveal Cannot Replicate Vault Heist
 
@@ -57,7 +101,7 @@ Unlike commit-reveal games, **bids, targets, Smoke Bomb usage, and remaining Ene
 
 ### On-Chain Fairness, Gas Hygiene & UX
 
-- **On-Chain Randomness**: Mystery Vault payouts (`20 + (FHE.randEuint8() % 90)`) and Solo Shadow Bot moves (`targetVault`, `bid`, `12.5%` Smoke threshold) are sampled inside the FHE coprocessor—tamper-proof against validators and players.
+- **On-Chain Randomness**: Mystery Vault payouts (`20 + (FHE.randEuint8() % 90)`) and Solo Shadow Bot moves (`targetVault`, `bid`, `12.5%` Smoke threshold) are sampled on-chain inside the FHE coprocessor via `FHE.randEuint8()`, keeping outcomes hidden until authorized decryption. Public Vaults 1 & 2 are deterministically seeded from on-chain match entropy (`block.prevrandao`, `block.timestamp`, `matchId`, `turn`, `playerCount`).
 - **Minimal FHE Bit-Width Hierarchy**: Uses `ebool`, `euint8`, and `euint16` inside all per-vault resolution loops, hoisting `zero8`/`zero16` once per turn, upcasting to `euint32` once per player per turn, and touching `euint64` only once per human player at Turn 5 finalization.
 - **Zero-Popup Gameplay UX**:
   - **Ephemeral Session Key (`sessionKeyOf`)**: A browser-local `localStorage` signer funded with `0.005 ETH` submits `activateScanner` and `submitMove` transactions directly with zero wallet popups (with automatic wallet fallback).
@@ -76,6 +120,7 @@ vault-heist-fhe/
 │   │   │   ├── HeistLootToken.sol         # OpenZeppelin ERC-7984 confidential cLOOT token
 │   │   │   └── libraries/HeistMath.sol    # Branchless FHE clamping, smoke, bot & resolution math
 │   │   ├── deploy/01_deploy_heist.ts      # Deploys contracts, sets gameMinter, exports typed ABIs
+│   │   ├── hardhat.config.ts              # Sepolia network, Etherscan V2 & FHEVM verify hooks
 │   │   └── test/                          # Hardhat local mock FHEVM unit & integration tests
 │   └── frontend/
 │       └── src/
@@ -89,43 +134,24 @@ vault-heist-fhe/
 
 ---
 
-## 4. Quickstart (< 2 Minutes)
+## 4. Quickstart
 
 ### Prerequisites
 - Node.js `>= 20` and `npm`
-- Sepolia ETH in a MetaMask / browser wallet for live testnet play (optional for local Hardhat FHEVM tests)
+- Sepolia ETH in a MetaMask / browser wallet for interacting with the deployed Sepolia contracts (not required for running the local Hardhat FHEVM test suite)
 
-### 1. Install & Run Smart Contract Tests (30s)
+### 1. Install & Run Smart Contract Tests
 
 ```bash
 npm install
 npm run test:contracts
 ```
 
-This compiles `VaultHeist.sol`, `HeistLootToken.sol`, and `HeistMath.sol` (`solc 0.8.27`, `evmVersion: "cancun"`) and executes the full `@fhevm/hardhat-plugin` mock FHEVM test suite (move clamping, Smoke Bomb `Code 99`, tie resolution, timeout recovery, Shadow Bot Solo flow, and ERC-7984 `cLOOT` minting).
+This compiles `VaultHeist.sol`, `HeistLootToken.sol`, and `HeistMath.sol` (`solc 0.8.27`, `evmVersion: "cancun"`) and executes the `@fhevm/hardhat-plugin` mock FHEVM test suite (**33 passing tests** covering move clamping, Smoke Bomb `Code 99`, tie resolution, timeout recovery, Shadow Bot Solo flow, and ERC-7984 `cLOOT` minting).
 
-### 2. Deploy Contracts to Sepolia
+### 2. Launch the Frontend Locally (Uses Verified Sepolia Contracts)
 
-Configure `packages/contracts/.env` (copy from `packages/contracts/.env.example`):
-
-```env
-SEPOLIA_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com
-PRIVATE_KEY=0xYOUR_DEPLOYER_PRIVATE_KEY
-ETHERSCAN_API_KEY=OPTIONAL_FOR_VERIFY
-```
-
-Deploy to Sepolia:
-
-```bash
-npm run deploy:sepolia
-```
-
-The deployment script (`packages/contracts/deploy/01_deploy_heist.ts`) automatically:
-1. Deploys `HeistLootToken` and `VaultHeist`.
-2. Calls `HeistLootToken.setGameMinter(vaultHeistAddress)`.
-3. Exports deployed Sepolia addresses and full `as const` ABIs directly into `packages/frontend/src/lib/contracts.ts`.
-
-### 3. Launch the Frontend
+> **No Redeployment Needed:** The verified Ethereum Sepolia contract addresses and typed ABIs are already exported in `packages/frontend/src/lib/contracts.ts`. Judges and reviewers do not need to redeploy contracts to inspect or connect to the existing Sepolia deployment.
 
 Configure `packages/frontend/.env.local` (copy from `packages/frontend/.env.example`):
 
@@ -133,9 +159,12 @@ Configure `packages/frontend/.env.local` (copy from `packages/frontend/.env.exam
 NEXT_PUBLIC_CHAIN_ENV=sepolia
 NEXT_PUBLIC_SEPOLIA_RPC_URL=https://ethereum-sepolia-rpc.publicnode.com
 NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID=YOUR_WALLETCONNECT_ID
+# Optional overrides (default to verified Sepolia addresses in src/lib/contracts.ts)
+NEXT_PUBLIC_VAULT_HEIST_ADDRESS=
+NEXT_PUBLIC_HEIST_LOOT_TOKEN_ADDRESS=
 ```
 
-Start the dev server:
+Start the local Next.js development server:
 
 ```bash
 npm run dev:frontend
@@ -145,7 +174,56 @@ Open **`http://localhost:3000`** in your browser.
 
 ---
 
-## 5. Testing Modes in Under 2 Minutes
+## 5. Deployment & Verification Reproducibility
+
+All contract environment variables are loaded explicitly from `packages/contracts/.env` by `packages/contracts/hardhat.config.ts` (`dotenv.config({ path: path.resolve(__dirname, ".env") })`). Copy `packages/contracts/.env.example` to `packages/contracts/.env` and populate only the variables needed for your task (never commit `.env` or real secrets):
+
+| Variable | Required For | Description |
+| :--- | :--- | :--- |
+| `SEPOLIA_RPC_URL` | Deploy / Verify | Ethereum Sepolia JSON-RPC URL (defaults to `https://ethereum-sepolia-rpc.publicnode.com`). |
+| `PRIVATE_KEY` | Fresh Deployment Only | Deployer wallet private key used to sign Sepolia deployment and `setGameMinter` transactions. Not required to verify existing contracts. |
+| `ETHERSCAN_API_KEY` | Verification | Etherscan V2 API key used by `@nomicfoundation/hardhat-verify` (trimmed automatically in `hardhat.config.ts`). |
+
+### Verifying the Existing Deployed Contracts (No Redeployment)
+
+`packages/contracts/hardhat.config.ts` includes two verification compatibility fixes for Sepolia FHEVM deployments:
+
+- **Etherscan V2 API Configuration:** Sets `etherscan.apiKey` to a single API key string, configures a `sepolia` (`chainId: 11155111`) `customChains` entry targeting `https://api.etherscan.io/v2/api` and `https://sepolia.etherscan.io`, and disables Sourcify (`sourcify.enabled = false`).
+- **Automatic Target-Network Compilation for FHEVM:** `@fhevm/hardhat-plugin` generates different `fhevmTemp/@fhevm/solidity/config/ZamaConfig.sol` sources for the local `hardhat` mock network vs. live networks (`sepolia`), altering `ZamaEthereumConfig` constructor creation bytecode. `hardhat.config.ts` wraps the `verify` task and `verify:verify` subtask to automatically run `TASK_COMPILE` under the target network before remote verification, synchronizing `ZamaConfig.sol` and `artifacts/build-info`.
+
+To reproduce Etherscan verification against the already-deployed Sepolia contracts, run from `packages/contracts`:
+
+```bash
+cd packages/contracts
+npx hardhat verify --network sepolia 0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9 0xC5f23181d01d879D036d9343eC044Fd3d7f04053
+npx hardhat verify --network sepolia 0xE490B54f3B1747CB222d436f376b23816FBe54B3 0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9
+```
+
+- The first command verifies `HeistLootToken` with its constructor `initialOwner` argument (`0xC5f23181d01d879D036d9343eC044Fd3d7f04053`).
+- The second command verifies `VaultHeist` with its constructor `lootTokenAddress` argument (`0x697eB5F91185da8d6c2EA47e3e775E5C5D9068d9`).
+
+### Reproducing a Fresh Sepolia Deployment (Optional)
+
+> Only run this if you intend to deploy a brand-new set of contracts from your own wallet. It is **not** needed to inspect, verify, or interact with the existing verified Sepolia deployment.
+
+From the repository root (with `SEPOLIA_RPC_URL` and `PRIVATE_KEY` set in `packages/contracts/.env`):
+
+```bash
+npm run deploy:sepolia
+```
+
+The deployment script (`packages/contracts/deploy/01_deploy_heist.ts`) executes with native Ethers v6 `ContractFactory` transactions (preserving idempotent reuse and `hardhat-deploy` metadata in `packages/contracts/deployments/sepolia/`) and automatically:
+
+1. Deploys `HeistLootToken(deployer)` and `VaultHeist(heistLootTokenAddress)` (waiting for 2 confirmations on Sepolia).
+2. Authorizes `VaultHeist` as the sole `gameMinter` via `HeistLootToken.setGameMinter(vaultHeistAddress)`.
+3. Exports the deployed contract addresses, `CHAIN_ID`, and full `as const` typed ABIs directly to `packages/frontend/src/lib/contracts.ts`.
+4. Prints the corresponding `npx hardhat verify --network sepolia ...` commands for the newly deployed addresses.
+
+---
+
+## 6. Local Frontend Walkthrough
+
+The walkthrough below describes how to exercise the Solo, Multiplayer, and Judge Inspector flows locally at `http://localhost:3000` against the verified Sepolia contracts *(note: production frontend hosting and live end-to-end Sepolia frontend gameplay validation are not yet marked complete)*.
 
 ### Mode A: Solo Tactical Heist (vs. On-Chain Shadow Bot)
 1. Connect your wallet on Sepolia at `http://localhost:3000`.
