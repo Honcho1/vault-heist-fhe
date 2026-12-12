@@ -1,4 +1,10 @@
 import { getDefaultConfig } from "@rainbow-me/rainbowkit";
+import {
+  metaMaskWallet,
+  rainbowWallet,
+  safeWallet,
+  walletConnectWallet,
+} from "@rainbow-me/rainbowkit/wallets";
 import { cookieStorage, createStorage, http } from "wagmi";
 import { hardhat, sepolia } from "wagmi/chains";
 import { zeroAddress } from "viem";
@@ -68,6 +74,17 @@ export const wagmiConfig = getDefaultConfig({
   projectId:
     process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID ||
     "00000000000000000000000000000000",
+  wallets: [
+    {
+      groupName: "Popular",
+      wallets: [
+        metaMaskWallet,
+        walletConnectWallet,
+        rainbowWallet,
+        safeWallet,
+      ],
+    },
+  ],
   chains: SUPPORTED_CHAINS,
   transports: {
     [sepolia.id]: http(SEPOLIA_RPC_URL),
