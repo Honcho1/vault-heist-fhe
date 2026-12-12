@@ -6,6 +6,13 @@
     "packages/contracts",
     "packages/frontend"
   ],
+  "overrides": {
+    "@rainbow-me/rainbowkit": {
+      "cuer": {
+        "qr": "0.5.5"
+      }
+    }
+  },
   "engines": {
     "node": ">=20.0.0"
   },
