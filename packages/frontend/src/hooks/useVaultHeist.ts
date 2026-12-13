@@ -7,7 +7,6 @@ import {
   useAccount,
   useChainId,
   usePublicClient,
-  useWatchContractEvent,
   useWriteContract,
 } from "wagmi";
 import {
@@ -33,6 +32,25 @@ import {
   useSessionSigner,
 } from "@/hooks/useSessionSigner";
 import type { MatchStatusCode, VaultMatch } from "@/hooks/useVaultLobbies";
+import {
+  clearPersistedScannerMetadata,
+  clearPersistedScannerRecoveryCursor,
+  decodeScannerActivatedFromLog,
+  decodeScannerActivatedFromReceipt,
+  pollVaultHeistEventsStep,
+  readPersistedScannerMetadata,
+  recoverScannerMetadataBounded,
+  recoverScannerMetadataFromTxHash,
+  resolveScannedMysteryHandle,
+  verifyScannerMetadataAgainstChain,
+  WATCHED_VAULT_HEIST_EVENT_NAMES,
+  writePersistedMatchAnchor,
+  writePersistedScannerMetadata,
+  type PersistedScannerMetadata,
+  type ScannerIdentity,
+  type ScannerRecoveryClient,
+  type ScannerRecoveryResult,
+} from "@/lib/scannerRecovery";
 
 export const MAX_HEIST_TURNS = 5;
 export const STARTING_HEIST_ENERGY = 100;
@@ -155,6 +173,34 @@ export interface UseVaultHeistOptions {
   /** Polling interval in ms while match is Waiting/Active. Defaults to 4000ms. */
   pollIntervalMs?: number;
 }
+
+export type ScannerRecoveryStatus =
+  | "idle"
+  | "not_needed"
+  | "recovering"
+  | "recovered"
+  | "unavailable"
+  | "error";
+
+export interface ScannerRecoveryUiState {
+  status: ScannerRecoveryStatus;
+  metadata: PersistedScannerMetadata | null;
+  mysteryHandle: Hex | null;
+  error: string | null;
+  canResume: boolean;
+  chunksScanned: number;
+  remainingBlocks: bigint;
+}
+
+const INITIAL_SCANNER_RECOVERY_STATE: ScannerRecoveryUiState = {
+  status: "idle",
+  metadata: null,
+  mysteryHandle: null,
+  error: null,
+  canResume: false,
+  chunksScanned: 0,
+  remainingBlocks: 0n,
+};
 
 function normalizeMatchId(
   matchId: bigint | number | string | null | undefined
@@ -315,25 +361,83 @@ export function useVaultHeist(
   const lastPrivateFingerprintRef = useRef<string>("");
   const decryptedTurnFingerprintsRef = useRef<Map<number, string>>(new Map());
   const inFlightTurnsRef = useRef<Set<number>>(new Set());
+  const resolvedTurnsCacheRef = useRef<Map<number, RawResolvedTurnHandles>>(
+    new Map()
+  );
+  const lastObservedProgressRef = useRef<{
+    status: MatchStatusCode;
+    currentTurn: number;
+  } | null>(null);
   const lastFinalScoresFingerprintRef = useRef<string>("");
   const inFlightFinalScoresRef = useRef<boolean>(false);
   const scannedTurnLocalRef = useRef<number | null>(null);
+  const scannerRecoveryAbortRef = useRef<AbortController | null>(null);
+  const attemptedAutoRecoveryKeyRef = useRef<string>("");
+  const verifiedMetadataKeyRef = useRef<string>("");
+  const inFlightVerificationKeyRef = useRef<string>("");
+
+  const [scannerRecovery, setScannerRecovery] =
+    useState<ScannerRecoveryUiState>(INITIAL_SCANNER_RECOVERY_STATE);
+
+  const scannerIdentity = useMemo<ScannerIdentity | null>(() => {
+    if (matchId === null || !address || !isDeployed) {
+      return null;
+    }
+    return {
+      chainId: activeChain.id,
+      contractAddress: vaultHeistAddress,
+      matchId,
+      playerAddress: address,
+    };
+  }, [activeChain.id, vaultHeistAddress, matchId, address, isDeployed]);
 
   const matchKey = `${activeChain.id}:${vaultHeistAddress.toLowerCase()}:${matchId?.toString() ?? "none"}:${address?.toLowerCase() ?? "anon"}`;
 
   useEffect(() => {
+    scannerRecoveryAbortRef.current?.abort();
+    scannerRecoveryAbortRef.current = null;
+
     activeMatchKeyRef.current = matchKey;
     lastPrivateFingerprintRef.current = "";
     decryptedTurnFingerprintsRef.current.clear();
     inFlightTurnsRef.current.clear();
+    resolvedTurnsCacheRef.current.clear();
+    lastObservedProgressRef.current = null;
     lastFinalScoresFingerprintRef.current = "";
     inFlightFinalScoresRef.current = false;
-    scannedTurnLocalRef.current = null;
+    attemptedAutoRecoveryKeyRef.current = "";
+    verifiedMetadataKeyRef.current = "";
+    inFlightVerificationKeyRef.current = "";
+
+    const persisted =
+      matchId !== null && address && isDeployed
+        ? readPersistedScannerMetadata({
+            chainId: activeChain.id,
+            contractAddress: vaultHeistAddress,
+            matchId,
+            playerAddress: address,
+          })
+        : null;
+
+    scannedTurnLocalRef.current = persisted?.turn ?? null;
+    setScannerRecovery(
+      persisted
+        ? {
+            status: "idle",
+            metadata: persisted,
+            mysteryHandle: null,
+            error: null,
+            canResume: false,
+            chunksScanned: 0,
+            remainingBlocks: 0n,
+          }
+        : INITIAL_SCANNER_RECOVERY_STATE
+    );
     setPrivateHud({
       energy: null,
       loot: null,
       smokeBombUsed: null,
-      scannedTurn: null,
+      scannedTurn: persisted?.turn ?? null,
       scannedMysteryLoot: null,
       cLootBalance: null,
     });
@@ -342,7 +446,14 @@ export function useVaultHeist(
     setActionError(null);
     setExecutionPhase("idle");
     setExecutionDetail("");
-  }, [matchKey]);
+  }, [matchKey, activeChain.id, vaultHeistAddress, matchId, address, isDeployed]);
+
+  useEffect(() => {
+    return () => {
+      scannerRecoveryAbortRef.current?.abort();
+      scannerRecoveryAbortRef.current = null;
+    };
+  }, []);
 
   const queryKey = useMemo(
     () => [
@@ -370,6 +481,8 @@ export function useVaultHeist(
         return null;
       }
 
+      const capturedQueryMatchKey = matchKey;
+
       const rawMatch = await publicClient.readContract({
         address: vaultHeistAddress,
         abi: VAULT_HEIST_ABI,
@@ -386,6 +499,33 @@ export function useVaultHeist(
         turnDeadline: rawMatch[5],
         players: rawMatch[6],
       };
+
+      const resolvedTurnCount =
+        match.status === 2
+          ? MAX_HEIST_TURNS
+          : match.status === 1
+            ? Math.max(0, match.currentTurn - 1)
+            : 0;
+
+      if (activeMatchKeyRef.current === capturedQueryMatchKey) {
+        const prevProgress = lastObservedProgressRef.current;
+        if (
+          prevProgress &&
+          (match.status < prevProgress.status ||
+            match.currentTurn < prevProgress.currentTurn)
+        ) {
+          resolvedTurnsCacheRef.current.clear();
+        }
+        lastObservedProgressRef.current = {
+          status: match.status,
+          currentTurn: match.currentTurn,
+        };
+        for (const cachedTurn of resolvedTurnsCacheRef.current.keys()) {
+          if (cachedTurn > resolvedTurnCount) {
+            resolvedTurnsCacheRef.current.delete(cachedTurn);
+          }
+        }
+      }
 
       const isPlayer = Boolean(
         address &&
@@ -439,26 +579,6 @@ export function useVaultHeist(
         })
       ).then((entries) => Object.fromEntries(entries));
 
-      const currentTurnMovesPromise =
-        match.currentTurn >= 1
-          ? Promise.all(
-              match.players.map(async (playerAddr) => {
-                const mv = await publicClient.readContract({
-                  address: vaultHeistAddress,
-                  abi: VAULT_HEIST_ABI,
-                  functionName: "getTurnMove",
-                  args: [matchId, match.currentTurn, playerAddr],
-                });
-                const handles: TurnMoveHandles = {
-                  targetVaultHandle: mv[0],
-                  validBidHandle: mv[1],
-                  validSmokeHandle: mv[2],
-                };
-                return [playerAddr.toLowerCase(), handles] as const;
-              })
-            ).then((entries) => Object.fromEntries(entries))
-          : Promise.resolve<Record<string, TurnMoveHandles>>({});
-
       const cLootBalancePromise =
         address && isContractDeployed(heistLootTokenAddress)
           ? publicClient
@@ -486,16 +606,52 @@ export function useVaultHeist(
             ).then((entries) => Object.fromEntries(entries))
           : Promise.resolve<Record<string, boolean>>({});
 
-      const resolvedTurnCount =
-        match.status === 2
-          ? MAX_HEIST_TURNS
-          : match.status === 1
-            ? Math.max(0, match.currentTurn - 1)
-            : 0;
+      const currentTurnMovesPromise =
+        match.currentTurn >= 1
+          ? submissionsPromise.then(async (submittedMap) => {
+              const entries = await Promise.all(
+                match.players.map(async (playerAddr) => {
+                  const lower = playerAddr.toLowerCase();
+                  if (match.status === 1 && !submittedMap[lower]) {
+                    const emptyHandles: TurnMoveHandles = {
+                      targetVaultHandle:
+                        "0x0000000000000000000000000000000000000000000000000000000000000000",
+                      validBidHandle:
+                        "0x0000000000000000000000000000000000000000000000000000000000000000",
+                      validSmokeHandle:
+                        "0x0000000000000000000000000000000000000000000000000000000000000000",
+                    };
+                    return [lower, emptyHandles] as const;
+                  }
+
+                  const mv = await publicClient.readContract({
+                    address: vaultHeistAddress,
+                    abi: VAULT_HEIST_ABI,
+                    functionName: "getTurnMove",
+                    args: [matchId, match.currentTurn, playerAddr],
+                  });
+                  const handles: TurnMoveHandles = {
+                    targetVaultHandle: mv[0],
+                    validBidHandle: mv[1],
+                    validSmokeHandle: mv[2],
+                  };
+                  return [lower, handles] as const;
+                })
+              );
+              return Object.fromEntries(entries);
+            })
+          : Promise.resolve<Record<string, TurnMoveHandles>>({});
 
       const resolvedTurnsPromise = Promise.all(
         Array.from({ length: resolvedTurnCount }, (_, idx) => idx + 1).map(
           async (turn): Promise<RawResolvedTurnHandles> => {
+            if (activeMatchKeyRef.current === capturedQueryMatchKey) {
+              const cached = resolvedTurnsCacheRef.current.get(turn);
+              if (cached) {
+                return cached;
+              }
+            }
+
             const [vaults, summary] = await Promise.all([
               publicClient.readContract({
                 address: vaultHeistAddress,
@@ -511,7 +667,7 @@ export function useVaultHeist(
               }),
             ]);
 
-            return {
+            const entry: RawResolvedTurnHandles = {
               turn,
               publicVaults: [Number(vaults[0][0]), Number(vaults[0][1])],
               vaultWinnerCodeHandles: [
@@ -521,6 +677,15 @@ export function useVaultHeist(
               ],
               revealedMysteryLootHandle: summary[1],
             };
+
+            if (
+              activeMatchKeyRef.current === capturedQueryMatchKey &&
+              !entry.vaultWinnerCodeHandles.every(isZeroHandle)
+            ) {
+              resolvedTurnsCacheRef.current.set(turn, entry);
+            }
+
+            return entry;
           }
         )
       );
@@ -565,51 +730,6 @@ export function useVaultHeist(
           ? (playerStatesByAddress[address.toLowerCase()] ?? null)
           : null;
 
-      let scannedTurnFromLogs: number | null = scannedTurnLocalRef.current;
-      let scannedMysteryHandle: Hex | null = null;
-
-      if (playerState?.scannerUsed && address) {
-        if (scannedTurnFromLogs === null) {
-          try {
-            const logs = await publicClient.getContractEvents({
-              address: vaultHeistAddress,
-              abi: VAULT_HEIST_ABI,
-              eventName: "ScannerActivated",
-              args: {
-                matchId,
-                player: address,
-              },
-              fromBlock: 0n,
-              toBlock: "latest",
-            });
-            const lastLog = logs[logs.length - 1];
-            if (lastLog?.args?.turn !== undefined) {
-              scannedTurnFromLogs = Number(lastLog.args.turn);
-              scannedTurnLocalRef.current = scannedTurnFromLogs;
-            }
-          } catch {
-            // Some public RPCs restrict wide log ranges; fallback to current turn if scanned live.
-          }
-        }
-
-        if (scannedTurnFromLogs !== null) {
-          if (
-            currentTurnVaults &&
-            currentTurnVaults.turn === scannedTurnFromLogs
-          ) {
-            scannedMysteryHandle = currentTurnVaults.mysteryVaultHandle;
-          } else {
-            const tv = await publicClient.readContract({
-              address: vaultHeistAddress,
-              abi: VAULT_HEIST_ABI,
-              functionName: "getTurnVaults",
-              args: [matchId, scannedTurnFromLogs],
-            });
-            scannedMysteryHandle = tv[1];
-          }
-        }
-      }
-
       return {
         match,
         currentTurnVaults,
@@ -620,8 +740,8 @@ export function useVaultHeist(
         resolvedTurns,
         finalScoreHandles,
         cLootBalanceHandle,
-        scannedTurnFromLogs,
-        scannedMysteryHandle,
+        scannedTurnFromLogs: null,
+        scannedMysteryHandle: null,
       };
     },
   });
@@ -630,90 +750,148 @@ export function useVaultHeist(
     void queryClient.invalidateQueries({ queryKey });
   }, [queryClient, queryKey]);
 
-  const watchEnabled = Boolean(isDeployed && matchId !== null);
+  const snapshot = matchQuery.data ?? null;
 
-  useWatchContractEvent({
-    address: vaultHeistAddress,
-    abi: VAULT_HEIST_ABI,
-    eventName: "MoveSubmitted",
-    enabled: watchEnabled,
-    onLogs(logs) {
-      if (logs.some((log) => log.args.matchId === matchId)) {
-        invalidateMatch();
+  const watchEnabled = Boolean(
+    isDeployed &&
+      matchId !== null &&
+      publicClient &&
+      snapshot !== null &&
+      snapshot.match.status !== 2
+  );
+
+  // Bounded single event-log polling watcher (<= 10 inclusive blocks per eth_getLogs request,
+  // safe catch-up cap after browser inactivity, and automatic teardown after MatchFinalized).
+  useEffect(() => {
+    if (!watchEnabled || !publicClient || matchId === null) {
+      return;
+    }
+
+    const capturedMatchKey = matchKey;
+    const controller = new AbortController();
+    let lastBlock: bigint | null = null;
+    let inFlight = false;
+
+    const runPoll = async () => {
+      if (inFlight || controller.signal.aborted) {
+        return;
       }
-    },
-  });
+      inFlight = true;
+      try {
+        const step = await pollVaultHeistEventsStep({
+          client: publicClient as unknown as ScannerRecoveryClient,
+          address: vaultHeistAddress,
+          abi: VAULT_HEIST_ABI,
+          lastBlock,
+          signal: controller.signal,
+        });
 
-  useWatchContractEvent({
-    address: vaultHeistAddress,
-    abi: VAULT_HEIST_ABI,
-    eventName: "TurnResolved",
-    enabled: watchEnabled,
-    onLogs(logs) {
-      if (logs.some((log) => log.args.matchId === matchId)) {
-        invalidateMatch();
-      }
-    },
-  });
+        if (
+          controller.signal.aborted ||
+          activeMatchKeyRef.current !== capturedMatchKey
+        ) {
+          return;
+        }
 
-  useWatchContractEvent({
-    address: vaultHeistAddress,
-    abi: VAULT_HEIST_ABI,
-    eventName: "TurnForceResolved",
-    enabled: watchEnabled,
-    onLogs(logs) {
-      if (logs.some((log) => log.args.matchId === matchId)) {
-        invalidateMatch();
-      }
-    },
-  });
+        lastBlock = step.nextLastBlock;
 
-  useWatchContractEvent({
-    address: vaultHeistAddress,
-    abi: VAULT_HEIST_ABI,
-    eventName: "ScannerActivated",
-    enabled: watchEnabled,
-    onLogs(logs) {
-      for (const log of logs) {
-        if (log.args.matchId === matchId) {
-          if (
-            address &&
-            log.args.player?.toLowerCase() === address.toLowerCase() &&
-            log.args.turn !== undefined
-          ) {
-            scannedTurnLocalRef.current = Number(log.args.turn);
+        if (step.reorgDetected) {
+          resolvedTurnsCacheRef.current.clear();
+          invalidateMatch();
+          return;
+        }
+
+        let shouldInvalidate = step.gapTooLarge;
+
+        for (const rawLog of step.logs) {
+          const log = rawLog as typeof rawLog & {
+            eventName?: string;
+            args?: {
+              matchId?: bigint;
+              player?: EvmAddress;
+              turn?: number | bigint;
+            };
+          };
+          if (log.removed) {
+            continue;
           }
+          const eventName = log.eventName;
+          if (!eventName || !WATCHED_VAULT_HEIST_EVENT_NAMES.has(eventName)) {
+            continue;
+          }
+          if (log.args?.matchId !== matchId) {
+            continue;
+          }
+
+          shouldInvalidate = true;
+
+          if (
+            eventName === "MatchCreated" &&
+            typeof log.blockNumber === "bigint"
+          ) {
+            writePersistedMatchAnchor({
+              chainId: activeChain.id,
+              contractAddress: vaultHeistAddress,
+              matchId,
+              createdBlockNumber: log.blockNumber,
+              createdBlockHash: log.blockHash ?? null,
+              createdTxHash: log.transactionHash ?? null,
+            });
+          }
+
+          if (eventName === "ScannerActivated" && scannerIdentity) {
+            const decoded = decodeScannerActivatedFromLog(
+              log,
+              scannerIdentity,
+              "watcher"
+            );
+            if (decoded) {
+              writePersistedScannerMetadata(decoded);
+              clearPersistedScannerRecoveryCursor(scannerIdentity);
+              if (activeMatchKeyRef.current === capturedMatchKey) {
+                scannedTurnLocalRef.current = decoded.turn;
+                setScannerRecovery((prev) => ({
+                  ...prev,
+                  metadata: decoded,
+                  error: null,
+                }));
+                setPrivateHud((prev) => ({
+                  ...prev,
+                  scannedTurn: decoded.turn,
+                }));
+              }
+            }
+          }
+        }
+
+        if (shouldInvalidate) {
           invalidateMatch();
         }
+      } finally {
+        inFlight = false;
       }
-    },
-  });
+    };
 
-  useWatchContractEvent({
-    address: vaultHeistAddress,
-    abi: VAULT_HEIST_ABI,
-    eventName: "MatchStarted",
-    enabled: watchEnabled,
-    onLogs(logs) {
-      if (logs.some((log) => log.args.matchId === matchId)) {
-        invalidateMatch();
-      }
-    },
-  });
+    void runPoll();
+    const timer = window.setInterval(() => {
+      void runPoll();
+    }, pollIntervalMs);
 
-  useWatchContractEvent({
-    address: vaultHeistAddress,
-    abi: VAULT_HEIST_ABI,
-    eventName: "MatchFinalized",
-    enabled: watchEnabled,
-    onLogs(logs) {
-      if (logs.some((log) => log.args.matchId === matchId)) {
-        invalidateMatch();
-      }
-    },
-  });
-
-  const snapshot = matchQuery.data ?? null;
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+    };
+  }, [
+    watchEnabled,
+    publicClient,
+    matchId,
+    matchKey,
+    activeChain.id,
+    vaultHeistAddress,
+    pollIntervalMs,
+    scannerIdentity,
+    invalidateMatch,
+  ]);
 
   const decryptResolvedTurn = useCallback(
     async (
@@ -877,10 +1055,13 @@ export function useVaultHeist(
 
       const scannedTurn =
         optionsArg?.scannedTurnOverride ??
+        scannerRecovery.metadata?.turn ??
         targetSnapshot.scannedTurnFromLogs ??
         scannedTurnLocalRef.current;
       const mysteryHandle =
-        optionsArg?.extraMysteryHandle ?? targetSnapshot.scannedMysteryHandle;
+        optionsArg?.extraMysteryHandle ??
+        scannerRecovery.mysteryHandle ??
+        targetSnapshot.scannedMysteryHandle;
 
       const requests: PrivateHandleRequest[] = [];
       if (!isZeroHandle(ps.encryptedEnergyHandle)) {
@@ -964,7 +1145,483 @@ export function useVaultHeist(
 
       return nextHud;
     },
-    [address, isConnected, vaultHeistAddress, heistLootTokenAddress, relayer]
+    [
+      address,
+      isConnected,
+      vaultHeistAddress,
+      heistLootTokenAddress,
+      relayer,
+      scannerRecovery.metadata?.turn,
+      scannerRecovery.mysteryHandle,
+    ]
+  );
+
+  const hasPlayerState = Boolean(snapshot?.playerState);
+  const playerScannerUsed = snapshot?.playerState?.scannerUsed;
+  const snapshotCurrentTurn = snapshot?.match.currentTurn;
+  const snapshotTurnDeadline = snapshot?.match.turnDeadline;
+  const snapshotVaultTurn = snapshot?.currentTurnVaults?.turn;
+  const snapshotVaultMysteryHandle =
+    snapshot?.currentTurnVaults?.mysteryVaultHandle;
+
+  // Dedicated bounded historical scanner recovery decoupled from 4s match polling.
+  useEffect(() => {
+    if (
+      !hasPlayerState ||
+      playerScannerUsed === undefined ||
+      !scannerIdentity ||
+      !publicClient ||
+      !isDeployed ||
+      matchId === null
+    ) {
+      return;
+    }
+
+    const capturedMatchKey = matchKey;
+
+    if (!playerScannerUsed) {
+      if (
+        scannerRecovery.status === "not_needed" &&
+        scannerRecovery.metadata === null
+      ) {
+        return;
+      }
+      if (readPersistedScannerMetadata(scannerIdentity)) {
+        clearPersistedScannerMetadata(scannerIdentity);
+      }
+      clearPersistedScannerRecoveryCursor(scannerIdentity);
+      scannedTurnLocalRef.current = null;
+      setScannerRecovery({
+        status: "not_needed",
+        metadata: null,
+        mysteryHandle: null,
+        error: null,
+        canResume: false,
+        chunksScanned: 0,
+        remainingBlocks: 0n,
+      });
+      return;
+    }
+
+    let candidateMeta =
+      scannerRecovery.metadata ?? readPersistedScannerMetadata(scannerIdentity);
+
+    if (
+      candidateMeta &&
+      snapshotCurrentTurn !== undefined &&
+      snapshotCurrentTurn > 0 &&
+      candidateMeta.turn > snapshotCurrentTurn
+    ) {
+      clearPersistedScannerMetadata(scannerIdentity);
+      candidateMeta = null;
+    }
+
+    const currentTurnVaultRef =
+      snapshotVaultTurn !== undefined && snapshotVaultMysteryHandle
+        ? {
+            turn: snapshotVaultTurn,
+            mysteryVaultHandle: snapshotVaultMysteryHandle,
+          }
+        : null;
+
+    if (candidateMeta) {
+      if (
+        scannerRecovery.status === "recovered" &&
+        scannerRecovery.metadata?.turn === candidateMeta.turn &&
+        scannerRecovery.mysteryHandle !== null &&
+        verifiedMetadataKeyRef.current === capturedMatchKey
+      ) {
+        return;
+      }
+
+      let cancelled = false;
+      const metaToVerify = candidateMeta;
+
+      void (async () => {
+        let verifiedMeta = metaToVerify;
+
+        if (verifiedMetadataKeyRef.current !== capturedMatchKey) {
+          if (inFlightVerificationKeyRef.current === capturedMatchKey) {
+            return;
+          }
+          inFlightVerificationKeyRef.current = capturedMatchKey;
+          let verification;
+          try {
+            verification = await verifyScannerMetadataAgainstChain(
+              publicClient as unknown as ScannerRecoveryClient,
+              scannerIdentity,
+              metaToVerify
+            );
+          } finally {
+            if (inFlightVerificationKeyRef.current === capturedMatchKey) {
+              inFlightVerificationKeyRef.current = "";
+            }
+          }
+          if (cancelled || activeMatchKeyRef.current !== capturedMatchKey) {
+            return;
+          }
+          if (!verification.valid) {
+            clearPersistedScannerMetadata(scannerIdentity);
+            scannedTurnLocalRef.current = null;
+            lastPrivateFingerprintRef.current = "";
+            setScannerRecovery({
+              status: "idle",
+              metadata: null,
+              mysteryHandle: null,
+              error: null,
+              canResume: false,
+              chunksScanned: 0,
+              remainingBlocks: 0n,
+            });
+            setPrivateHud((prev) => ({
+              ...prev,
+              scannedTurn: null,
+              scannedMysteryLoot: null,
+            }));
+            return;
+          }
+          verifiedMetadataKeyRef.current = capturedMatchKey;
+          if (verification.updated) {
+            verifiedMeta =
+              writePersistedScannerMetadata(verification.metadata) ??
+              verification.metadata;
+          }
+        }
+
+        const handle = await resolveScannedMysteryHandle({
+          client: publicClient as unknown as ScannerRecoveryClient,
+          contractAddress: vaultHeistAddress,
+          matchId,
+          confirmedTurn: verifiedMeta.turn,
+          currentTurnVaults: currentTurnVaultRef,
+        });
+
+        if (cancelled || activeMatchKeyRef.current !== capturedMatchKey) {
+          return;
+        }
+
+        scannedTurnLocalRef.current = verifiedMeta.turn;
+        setScannerRecovery({
+          status: "recovered",
+          metadata: verifiedMeta,
+          mysteryHandle: handle,
+          error: null,
+          canResume: false,
+          chunksScanned: 0,
+          remainingBlocks: 0n,
+        });
+        setPrivateHud((prev) =>
+          prev.scannedTurn === verifiedMeta.turn
+            ? prev
+            : { ...prev, scannedTurn: verifiedMeta.turn }
+        );
+      })().catch(() => {
+        // Keep gameplay available even if handle lookup temporarily fails.
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (attemptedAutoRecoveryKeyRef.current === capturedMatchKey) {
+      return;
+    }
+
+    attemptedAutoRecoveryKeyRef.current = capturedMatchKey;
+    scannerRecoveryAbortRef.current?.abort();
+    const controller = new AbortController();
+    scannerRecoveryAbortRef.current = controller;
+
+    setScannerRecovery({
+      status: "recovering",
+      metadata: null,
+      mysteryHandle: null,
+      error: null,
+      canResume: false,
+      chunksScanned: 0,
+      remainingBlocks: 0n,
+    });
+
+    void (async () => {
+      const result = await recoverScannerMetadataBounded(
+        publicClient as unknown as ScannerRecoveryClient,
+        scannerIdentity,
+        {
+          currentTurn: snapshotCurrentTurn ?? null,
+          turnDeadline: snapshotTurnDeadline ?? null,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (
+              controller.signal.aborted ||
+              activeMatchKeyRef.current !== capturedMatchKey
+            ) {
+              return;
+            }
+            setScannerRecovery((prev) =>
+              prev.status === "recovering"
+                ? {
+                    ...prev,
+                    chunksScanned: progress.chunksScanned,
+                    remainingBlocks: progress.remainingBlocks,
+                  }
+                : prev
+            );
+          },
+        }
+      );
+
+      if (
+        controller.signal.aborted ||
+        activeMatchKeyRef.current !== capturedMatchKey ||
+        result.status === "aborted"
+      ) {
+        return;
+      }
+
+      if (result.status === "recovered") {
+        const handle = await resolveScannedMysteryHandle({
+          client: publicClient as unknown as ScannerRecoveryClient,
+          contractAddress: vaultHeistAddress,
+          matchId,
+          confirmedTurn: result.metadata.turn,
+          currentTurnVaults: currentTurnVaultRef,
+        }).catch(() => null);
+
+        if (
+          controller.signal.aborted ||
+          activeMatchKeyRef.current !== capturedMatchKey
+        ) {
+          return;
+        }
+
+        scannedTurnLocalRef.current = result.metadata.turn;
+        verifiedMetadataKeyRef.current = capturedMatchKey;
+        setScannerRecovery({
+          status: "recovered",
+          metadata: result.metadata,
+          mysteryHandle: handle,
+          error: null,
+          canResume: false,
+          chunksScanned: result.chunksScanned,
+          remainingBlocks: 0n,
+        });
+        setPrivateHud((prev) => ({
+          ...prev,
+          scannedTurn: result.metadata.turn,
+        }));
+        return;
+      }
+
+      setScannerRecovery({
+        status: result.status === "unavailable" ? "unavailable" : "error",
+        metadata: null,
+        mysteryHandle: null,
+        error: result.message,
+        canResume: result.canResume,
+        chunksScanned: result.chunksScanned,
+        remainingBlocks: result.remainingBlocks,
+      });
+    })();
+  }, [
+    matchKey,
+    publicClient,
+    isDeployed,
+    matchId,
+    vaultHeistAddress,
+    scannerIdentity,
+    hasPlayerState,
+    playerScannerUsed,
+    snapshotCurrentTurn,
+    snapshotTurnDeadline,
+    snapshotVaultTurn,
+    snapshotVaultMysteryHandle,
+    scannerRecovery.status,
+    scannerRecovery.metadata,
+    scannerRecovery.mysteryHandle,
+  ]);
+
+  const resumeScannerRecovery =
+    useCallback(async (): Promise<ScannerRecoveryResult | null> => {
+      if (!publicClient || !scannerIdentity || matchId === null) {
+        return null;
+      }
+
+      const capturedMatchKey = activeMatchKeyRef.current;
+      scannerRecoveryAbortRef.current?.abort();
+      const controller = new AbortController();
+      scannerRecoveryAbortRef.current = controller;
+
+      setScannerRecovery((prev) => ({
+        ...prev,
+        status: "recovering",
+        error: null,
+      }));
+
+      const result = await recoverScannerMetadataBounded(
+        publicClient as unknown as ScannerRecoveryClient,
+        scannerIdentity,
+        {
+          currentTurn: snapshot?.match.currentTurn ?? null,
+          turnDeadline: snapshot?.match.turnDeadline ?? null,
+          resumeFromCursor: true,
+          signal: controller.signal,
+          onProgress: (progress) => {
+            if (
+              controller.signal.aborted ||
+              activeMatchKeyRef.current !== capturedMatchKey
+            ) {
+              return;
+            }
+            setScannerRecovery((prev) =>
+              prev.status === "recovering"
+                ? {
+                    ...prev,
+                    chunksScanned: progress.chunksScanned,
+                    remainingBlocks: progress.remainingBlocks,
+                  }
+                : prev
+            );
+          },
+        }
+      );
+
+      if (
+        controller.signal.aborted ||
+        activeMatchKeyRef.current !== capturedMatchKey ||
+        result.status === "aborted"
+      ) {
+        return result;
+      }
+
+      if (result.status === "recovered") {
+        const handle = await resolveScannedMysteryHandle({
+          client: publicClient as unknown as ScannerRecoveryClient,
+          contractAddress: vaultHeistAddress,
+          matchId,
+          confirmedTurn: result.metadata.turn,
+          currentTurnVaults: snapshot?.currentTurnVaults,
+        }).catch(() => null);
+
+        if (activeMatchKeyRef.current !== capturedMatchKey) {
+          return result;
+        }
+
+        scannedTurnLocalRef.current = result.metadata.turn;
+        verifiedMetadataKeyRef.current = capturedMatchKey;
+        setScannerRecovery({
+          status: "recovered",
+          metadata: result.metadata,
+          mysteryHandle: handle,
+          error: null,
+          canResume: false,
+          chunksScanned: result.chunksScanned,
+          remainingBlocks: 0n,
+        });
+        setPrivateHud((prev) => ({
+          ...prev,
+          scannedTurn: result.metadata.turn,
+        }));
+        return result;
+      }
+
+      setScannerRecovery({
+        status: result.status === "unavailable" ? "unavailable" : "error",
+        metadata: null,
+        mysteryHandle: null,
+        error: result.message,
+        canResume: result.canResume,
+        chunksScanned: result.chunksScanned,
+        remainingBlocks: result.remainingBlocks,
+      });
+      return result;
+    }, [
+      publicClient,
+      scannerIdentity,
+      matchId,
+      vaultHeistAddress,
+      snapshot?.match.currentTurn,
+      snapshot?.match.turnDeadline,
+      snapshot?.currentTurnVaults,
+    ]);
+
+  const recoverScannerFromTxHash = useCallback(
+    async (txHash: string): Promise<ScannerRecoveryResult | null> => {
+      if (!publicClient || !scannerIdentity || matchId === null) {
+        return null;
+      }
+
+      const capturedMatchKey = activeMatchKeyRef.current;
+      scannerRecoveryAbortRef.current?.abort();
+      const controller = new AbortController();
+      scannerRecoveryAbortRef.current = controller;
+
+      setScannerRecovery((prev) => ({
+        ...prev,
+        status: "recovering",
+        error: null,
+      }));
+
+      const result = await recoverScannerMetadataFromTxHash(
+        publicClient as unknown as ScannerRecoveryClient,
+        scannerIdentity,
+        txHash,
+        { signal: controller.signal }
+      );
+
+      if (
+        controller.signal.aborted ||
+        activeMatchKeyRef.current !== capturedMatchKey ||
+        result.status === "aborted"
+      ) {
+        return result;
+      }
+
+      if (result.status === "recovered") {
+        const handle = await resolveScannedMysteryHandle({
+          client: publicClient as unknown as ScannerRecoveryClient,
+          contractAddress: vaultHeistAddress,
+          matchId,
+          confirmedTurn: result.metadata.turn,
+          currentTurnVaults: snapshot?.currentTurnVaults,
+        }).catch(() => null);
+
+        if (activeMatchKeyRef.current !== capturedMatchKey) {
+          return result;
+        }
+
+        scannedTurnLocalRef.current = result.metadata.turn;
+        verifiedMetadataKeyRef.current = capturedMatchKey;
+        setScannerRecovery({
+          status: "recovered",
+          metadata: result.metadata,
+          mysteryHandle: handle,
+          error: null,
+          canResume: false,
+          chunksScanned: 0,
+          remainingBlocks: 0n,
+        });
+        setPrivateHud((prev) => ({
+          ...prev,
+          scannedTurn: result.metadata.turn,
+        }));
+        return result;
+      }
+
+      setScannerRecovery((prev) => ({
+        ...prev,
+        status: result.status === "unavailable" ? "unavailable" : "error",
+        error: result.message,
+      }));
+      return result;
+    },
+    [
+      publicClient,
+      scannerIdentity,
+      matchId,
+      vaultHeistAddress,
+      snapshot?.currentTurnVaults,
+    ]
   );
 
   // Automatically decrypt public round summaries whenever a turn resolves on-chain.
@@ -1123,7 +1780,7 @@ export function useVaultHeist(
     if (matchId === null) {
       throw new Error("Invalid match ID.");
     }
-    if (!isConnected || !address) {
+    if (!isConnected || !address || !scannerIdentity) {
       throw new Error("Connect your wallet before activating the Scanner.");
     }
     if (!snapshot || snapshot.match.status !== 1) {
@@ -1136,8 +1793,8 @@ export function useVaultHeist(
       throw new Error("Scanner gadget has already been used in this match.");
     }
 
-    const scanTurn = snapshot.match.currentTurn;
-    const mysteryHandle = snapshot.currentTurnVaults?.mysteryVaultHandle ?? null;
+    const capturedMatchKey = activeMatchKeyRef.current;
+    const preTxTurnVaults = snapshot.currentTurnVaults;
 
     try {
       setExecutionPhase("executing");
@@ -1148,16 +1805,81 @@ export function useVaultHeist(
         args: [matchId],
         waitForReceipt: true,
       });
+
+      const receipt =
+        txResult.receipt ??
+        (publicClient
+          ? await publicClient.waitForTransactionReceipt({ hash: txResult.hash })
+          : undefined);
+
+      const decoded = decodeScannerActivatedFromReceipt(receipt, scannerIdentity);
+      if (!decoded.ok) {
+        throw new Error(decoded.message);
+      }
+
+      const confirmedTurn = decoded.metadata.turn;
+
+      // Persist confirmed public scanner metadata BEFORE refetching or decrypting
+      // so a failed FHE decryption never loses a successful on-chain activation.
+      const persistedMeta =
+        writePersistedScannerMetadata(decoded.metadata) ?? decoded.metadata;
+      clearPersistedScannerRecoveryCursor(scannerIdentity);
+
+      if (activeMatchKeyRef.current !== capturedMatchKey) {
+        return {
+          hash: txResult.hash,
+          signerMode: txResult.signerMode,
+          turn: confirmedTurn,
+          mysteryLoot: null,
+        };
+      }
+
       setLastTxHash(txResult.hash);
-      scannedTurnLocalRef.current = scanTurn;
+      scannedTurnLocalRef.current = confirmedTurn;
+      verifiedMetadataKeyRef.current = capturedMatchKey;
+      setScannerRecovery({
+        status: "recovered",
+        metadata: persistedMeta,
+        mysteryHandle: null,
+        error: null,
+        canResume: false,
+        chunksScanned: 0,
+        remainingBlocks: 0n,
+      });
+      setPrivateHud((prev) => ({
+        ...prev,
+        scannedTurn: confirmedTurn,
+      }));
 
       setExecutionPhase("decrypting");
       setExecutionDetail(EXECUTION_PHASE_LABELS.decrypting);
 
       const refreshed = await matchQuery.refetch();
       const updatedSnapshot = refreshed.data ?? snapshot;
-      const targetHandle =
-        updatedSnapshot.currentTurnVaults?.mysteryVaultHandle ?? mysteryHandle;
+
+      const targetHandle = await resolveScannedMysteryHandle({
+        client: publicClient as unknown as ScannerRecoveryClient | undefined,
+        contractAddress: vaultHeistAddress,
+        matchId,
+        confirmedTurn,
+        currentTurnVaults: updatedSnapshot.currentTurnVaults,
+        fallbackTurnVaults: preTxTurnVaults,
+      });
+
+      if (activeMatchKeyRef.current !== capturedMatchKey) {
+        return {
+          hash: txResult.hash,
+          signerMode: txResult.signerMode,
+          turn: confirmedTurn,
+          mysteryLoot: null,
+        };
+      }
+
+      setScannerRecovery((prev) =>
+        prev.metadata?.turn === confirmedTurn
+          ? { ...prev, mysteryHandle: targetHandle }
+          : prev
+      );
 
       let decryptedMysteryLoot: number | null = null;
       if (targetHandle && !isZeroHandle(targetHandle)) {
@@ -1167,41 +1889,48 @@ export function useVaultHeist(
             playerState: updatedSnapshot.playerState
               ? { ...updatedSnapshot.playerState, scannerUsed: true }
               : null,
-            scannedTurnFromLogs: scanTurn,
+            scannedTurnFromLogs: confirmedTurn,
             scannedMysteryHandle: targetHandle,
           },
           {
             force: true,
             extraMysteryHandle: targetHandle,
-            scannedTurnOverride: scanTurn,
+            scannedTurnOverride: confirmedTurn,
           }
         );
         decryptedMysteryLoot = hud?.scannedMysteryLoot ?? null;
       }
 
-      setExecutionPhase("idle");
-      setExecutionDetail("");
+      if (activeMatchKeyRef.current === capturedMatchKey) {
+        setExecutionPhase("idle");
+        setExecutionDetail("");
+      }
 
       return {
         hash: txResult.hash,
         signerMode: txResult.signerMode,
-        turn: scanTurn,
+        turn: confirmedTurn,
         mysteryLoot: decryptedMysteryLoot,
       };
     } catch (err) {
       const message =
         err instanceof Error ? err.message : "Failed to scan Mystery Vault.";
-      setActionError(message);
-      setExecutionPhase("error");
-      setExecutionDetail(message);
+      if (activeMatchKeyRef.current === capturedMatchKey) {
+        setActionError(message);
+        setExecutionPhase("error");
+        setExecutionDetail(message);
+      }
       throw err;
     }
   }, [
     matchId,
     isConnected,
     address,
+    scannerIdentity,
     snapshot,
     session,
+    publicClient,
+    vaultHeistAddress,
     matchQuery,
     decryptPrivateForSnapshot,
   ]);
@@ -1484,6 +2213,7 @@ export function useVaultHeist(
     hasPlayerSubmitted,
     submittedCount,
     privateHud,
+    scannerRecovery,
     decryptedTurns,
     turnSummaries: sortedTurnSummaries,
     latestTurnSummary,
@@ -1503,6 +2233,8 @@ export function useVaultHeist(
     startMultiplayerMatch,
     forceResolveExpiredTurn,
     unlockPrivateState,
+    resumeScannerRecovery,
+    recoverScannerFromTxHash,
     refetch: matchQuery.refetch,
   };
 }

@@ -83,6 +83,7 @@ export default function MatchArenaPage({
     hasPlayerSubmitted,
     submittedCount,
     privateHud,
+    scannerRecovery,
     decryptedTurns,
     turnSummaries,
     finalScores,
@@ -98,6 +99,8 @@ export default function MatchArenaPage({
     startMultiplayerMatch,
     forceResolveExpiredTurn,
     unlockPrivateState,
+    resumeScannerRecovery,
+    recoverScannerFromTxHash,
     refetch,
   } = heist;
 
@@ -231,7 +234,10 @@ export default function MatchArenaPage({
         args: [matchId, sessionKeyArg],
       });
       if (publicClient) {
-        await publicClient.waitForTransactionReceipt({ hash });
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== "success") {
+          throw new Error(`joinMatch transaction reverted (${hash}).`);
+        }
       }
       await Promise.all([refetch(), session.refreshSessionStatus()]);
     } catch (err) {
@@ -268,6 +274,9 @@ export default function MatchArenaPage({
     match?.status === 2 && currentTurnVaults
       ? (decryptedTurns[currentTurnVaults.turn]?.revealedMysteryLoot ?? null)
       : null;
+
+  const resolvedScannedTurn =
+    privateHud.scannedTurn ?? scannerRecovery.metadata?.turn ?? null;
 
   return (
     <div className="heist-grid-bg min-h-screen">
@@ -688,15 +697,25 @@ export default function MatchArenaPage({
                           isPlayerInMatch={isPlayerInMatch}
                           hasPlayerSubmitted={hasPlayerSubmitted}
                           scannerUsed={Boolean(playerState?.scannerUsed)}
-                          scannedTurn={privateHud.scannedTurn}
+                          scannedTurn={resolvedScannedTurn}
                           scannedMysteryLoot={privateHud.scannedMysteryLoot}
                           revealedMysteryLoot={revealedMysteryOnCurrentTurn}
                           isScanning={isScanning}
                           isBusy={isBusy}
+                          scannerRecoveryStatus={scannerRecovery.status}
+                          scannerRecoveryError={scannerRecovery.error}
+                          canResumeScannerRecovery={scannerRecovery.canResume}
+                          scannerChunksScanned={scannerRecovery.chunksScanned}
                           onDeployScanner={handleDeployScanner}
                           onUnlockHud={async () => {
                             await unlockPrivateState();
                           }}
+                          onResumeScannerRecovery={async () => {
+                            await resumeScannerRecovery();
+                          }}
+                          onRecoverScannerByTxHash={async (txHash) =>
+                            recoverScannerFromTxHash(txHash)
+                          }
                         />
                       </div>
                     </section>
@@ -716,7 +735,7 @@ export default function MatchArenaPage({
                       publicVaults={currentTurnVaults?.publicVaults}
                       scannedMysteryLoot={privateHud.scannedMysteryLoot}
                       scannedCurrentTurn={
-                        privateHud.scannedTurn === match.currentTurn
+                        resolvedScannedTurn === match.currentTurn
                       }
                       currentTurn={match.currentTurn}
                       isBusy={isBusy}

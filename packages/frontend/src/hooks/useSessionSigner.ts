@@ -346,6 +346,12 @@ export function useSessionSigner() {
             ? await publicClient.waitForTransactionReceipt({ hash })
             : undefined;
 
+          if (receipt && receipt.status === "reverted") {
+            throw new Error(
+              `${request.functionName} transaction reverted on-chain (${hash}).`
+            );
+          }
+
           await refreshSessionStatus();
           return { hash, signerMode: "session", receipt };
         }
@@ -362,6 +368,12 @@ export function useSessionSigner() {
           shouldWait && publicClient
             ? await publicClient.waitForTransactionReceipt({ hash })
             : undefined;
+
+        if (receipt && receipt.status === "reverted") {
+          throw new Error(
+            `${request.functionName} transaction reverted on-chain (${hash}).`
+          );
+        }
 
         return { hash, signerMode: "wallet", receipt };
       } catch (err) {

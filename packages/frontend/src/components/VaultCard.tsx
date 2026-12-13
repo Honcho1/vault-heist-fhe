@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import { motion } from "framer-motion";
 import {
   CheckCircle2,
@@ -8,10 +9,13 @@ import {
   Flame,
   Lock,
   Radar,
+  RefreshCw,
   Shield,
   Sparkles,
 } from "lucide-react";
 import type { Hex } from "viem";
+import type { ScannerRecoveryStatus } from "@/hooks/useVaultHeist";
+import type { ScannerRecoveryResult } from "@/lib/scannerRecovery";
 
 export interface VaultCardProps {
   vaultId: 1 | 2 | 3;
@@ -30,8 +34,16 @@ export interface VaultCardProps {
   revealedMysteryLoot?: number | null;
   isScanning?: boolean;
   isBusy?: boolean;
+  scannerRecoveryStatus?: ScannerRecoveryStatus;
+  scannerRecoveryError?: string | null;
+  canResumeScannerRecovery?: boolean;
+  scannerChunksScanned?: number;
   onDeployScanner?: () => Promise<void> | void;
   onUnlockHud?: () => Promise<void> | void;
+  onResumeScannerRecovery?: () => Promise<unknown> | void;
+  onRecoverScannerByTxHash?: (
+    txHash: string
+  ) => Promise<ScannerRecoveryResult | null | void> | void;
 }
 
 function truncateHandle(handle?: Hex | null): string {
@@ -56,9 +68,22 @@ export function VaultCard({
   revealedMysteryLoot,
   isScanning = false,
   isBusy = false,
+  scannerRecoveryStatus = "idle",
+  scannerRecoveryError = null,
+  canResumeScannerRecovery = false,
+  scannerChunksScanned = 0,
   onDeployScanner,
   onUnlockHud,
+  onResumeScannerRecovery,
+  onRecoverScannerByTxHash,
 }: VaultCardProps) {
+  const [showTxRecovery, setShowTxRecovery] = useState(false);
+  const [txHashInput, setTxHashInput] = useState("");
+  const [txRecoveryBusy, setTxRecoveryBusy] = useState(false);
+  const [txRecoveryLocalError, setTxRecoveryLocalError] = useState<string | null>(
+    null
+  );
+
   const isMystery = vaultId === 3;
   const hasPrivateIntel =
     isMystery &&
@@ -84,6 +109,49 @@ export function VaultCard({
     scannedTurn === currentTurn &&
     scannedMysteryLoot === null &&
     !hasPublicReveal;
+
+  const isRecoveringScanner =
+    isMystery &&
+    scannerUsed &&
+    scannedTurn === null &&
+    !hasPublicReveal &&
+    scannerRecoveryStatus === "recovering";
+
+  const needsManualScannerRecovery =
+    isMystery &&
+    scannerUsed &&
+    scannedTurn === null &&
+    !hasPublicReveal &&
+    (scannerRecoveryStatus === "unavailable" ||
+      scannerRecoveryStatus === "error");
+
+  const handleTxRecoverySubmit = async () => {
+    const trimmed = txHashInput.trim();
+    if (!/^0x[0-9a-fA-F]{64}$/.test(trimmed)) {
+      setTxRecoveryLocalError("Enter a valid 32-byte tx hash (0x...).");
+      return;
+    }
+    if (!onRecoverScannerByTxHash) {
+      return;
+    }
+    setTxRecoveryLocalError(null);
+    setTxRecoveryBusy(true);
+    try {
+      const result = await onRecoverScannerByTxHash(trimmed);
+      if (result && result.status === "recovered") {
+        setShowTxRecovery(false);
+        setTxHashInput("");
+      } else if (result && "message" in result) {
+        setTxRecoveryLocalError(result.message);
+      }
+    } catch (err) {
+      setTxRecoveryLocalError(
+        err instanceof Error ? err.message : "Failed to recover from tx hash."
+      );
+    } finally {
+      setTxRecoveryBusy(false);
+    }
+  };
 
   const borderStyle = selected
     ? isMystery
@@ -290,6 +358,91 @@ export function VaultCard({
           ) : hasPrivateIntel ? (
             <div className="rounded-xl border border-cipher-500/35 bg-cipher-500/10 px-3 py-2 text-center font-mono text-[11px] text-cipher-300">
               Scanner Active on Turn {currentTurn} · Rivals see only scan event
+            </div>
+          ) : isRecoveringScanner ? (
+            <div className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-cipher-500/35 bg-cipher-500/10 px-3 py-2 font-mono text-[11px] text-cipher-300">
+              <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              <span>
+                Recovering Scanner Intel
+                {scannerChunksScanned > 0
+                  ? ` (${scannerChunksScanned} chunks)`
+                  : "..."}
+              </span>
+            </div>
+          ) : needsManualScannerRecovery ? (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => e.stopPropagation()}
+              className="space-y-2 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 font-mono text-[11px] text-amber-200"
+            >
+              <p className="leading-relaxed">
+                {scannerRecoveryError ||
+                  "Scanner activation turn could not be recovered within the initial RPC budget."}
+              </p>
+
+              <div className="flex flex-wrap gap-2">
+                {canResumeScannerRecovery && onResumeScannerRecovery && (
+                  <button
+                    type="button"
+                    disabled={isBusy || txRecoveryBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onResumeScannerRecovery();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-amber-100 transition hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>Search Earlier Blocks</span>
+                  </button>
+                )}
+
+                {onRecoverScannerByTxHash && (
+                  <button
+                    type="button"
+                    disabled={isBusy || txRecoveryBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowTxRecovery((prev) => !prev);
+                      setTxRecoveryLocalError(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-obsidian-950 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 transition hover:border-slate-600 disabled:opacity-50"
+                  >
+                    <span>
+                      {showTxRecovery ? "Hide Tx Input" : "Recover by Tx Hash"}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {showTxRecovery && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={txHashInput}
+                      onChange={(e) => setTxHashInput(e.target.value)}
+                      placeholder="0x... scanner tx hash"
+                      className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-obsidian-950 px-2.5 py-1.5 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-cipher-400 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={txRecoveryBusy || !txHashInput.trim()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleTxRecoverySubmit();
+                      }}
+                      className="rounded-lg bg-cipher-500 px-2.5 py-1.5 text-[11px] font-bold text-obsidian-950 transition hover:bg-cipher-400 disabled:opacity-50"
+                    >
+                      {txRecoveryBusy ? "..." : "Verify"}
+                    </button>
+                  </div>
+                  {txRecoveryLocalError && (
+                    <p className="text-[10px] text-rose-300">
+                      {txRecoveryLocalError}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           ) : scannerUsed ? (
             <div className="rounded-xl border border-slate-800 bg-obsidian-900/80 px-3 py-2 text-center font-mono text-[11px] text-slate-400">

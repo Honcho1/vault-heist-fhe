@@ -23,6 +23,7 @@ import { SessionKeyPanel } from "@/components/SessionKeyPanel";
 import { useSessionSigner } from "@/hooks/useSessionSigner";
 import { useVaultLobbies } from "@/hooks/useVaultLobbies";
 import { VAULT_HEIST_ABI } from "@/lib/contracts";
+import { writePersistedMatchAnchor } from "@/lib/scannerRecovery";
 import { getChainById, getVaultHeistAddress, isContractDeployed } from "@/lib/wagmi";
 
 export default function LobbyPage() {
@@ -98,14 +99,30 @@ export default function LobbyPage() {
       let newMatchId: bigint | null = null;
       if (publicClient) {
         const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== "success") {
+          throw new Error(`createMatch transaction reverted (${hash}).`);
+        }
+        const contractLogs = receipt.logs.filter(
+          (log) =>
+            log.removed !== true &&
+            log.address.toLowerCase() === vaultHeistAddress.toLowerCase()
+        );
         const logs = parseEventLogs({
           abi: VAULT_HEIST_ABI,
           eventName: "MatchCreated",
-          logs: receipt.logs,
+          logs: contractLogs,
         });
         if (logs[0]?.args.matchId !== undefined) {
           newMatchId = logs[0].args.matchId;
           setCreatedMatchId(newMatchId);
+          writePersistedMatchAnchor({
+            chainId: activeChain.id,
+            contractAddress: vaultHeistAddress,
+            matchId: newMatchId,
+            createdBlockNumber: receipt.blockNumber,
+            createdBlockHash: receipt.blockHash,
+            createdTxHash: receipt.transactionHash,
+          });
         }
       }
 
@@ -149,7 +166,10 @@ export default function LobbyPage() {
       });
 
       if (publicClient) {
-        await publicClient.waitForTransactionReceipt({ hash });
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== "success") {
+          throw new Error(`joinMatch transaction reverted (${hash}).`);
+        }
       }
 
       await Promise.all([lobbies.refetch(), session.refreshSessionStatus()]);
