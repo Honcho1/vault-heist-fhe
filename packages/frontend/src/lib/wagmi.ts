@@ -7,24 +7,47 @@ import {
 } from "@rainbow-me/rainbowkit/wallets";
 import { cookieStorage, createStorage, http } from "wagmi";
 import { hardhat, sepolia } from "wagmi/chains";
-import { zeroAddress } from "viem";
+import { zeroAddress, type Chain } from "viem";
 import { getContractAddresses, type EvmAddress } from "@/lib/contracts";
+import {
+  evaluateWalletConnectConfig,
+  getRequiredChain,
+  getSupportedChainById as findSupportedChainById,
+  getSupportedChainsForEnv,
+  resolveChainEnvironment,
+} from "@/lib/networkGuard";
+import { SEPOLIA_HTTP_BATCH_CONFIG } from "@/lib/rpcPolling";
 
-const rawChainEnv = (process.env.NEXT_PUBLIC_CHAIN_ENV ?? "sepolia").trim().toLowerCase();
+const CHAIN_ENV_RESOLUTION = resolveChainEnvironment(
+  process.env.NEXT_PUBLIC_CHAIN_ENV
+);
 
-export const IS_LOCAL_CHAIN_ENV = ["hardhat", "localhost", "local"].includes(rawChainEnv);
+export const CHAIN_CONFIG_ERROR: string | null = CHAIN_ENV_RESOLUTION.error;
 
-export const ACTIVE_CHAIN = IS_LOCAL_CHAIN_ENV ? hardhat : sepolia;
+export const IS_LOCAL_CHAIN_ENV = CHAIN_ENV_RESOLUTION.isLocal;
 
-export const SUPPORTED_CHAINS = IS_LOCAL_CHAIN_ENV
-  ? ([hardhat, sepolia] as const)
-  : ([sepolia, hardhat] as const);
+export const ACTIVE_CHAIN = getRequiredChain(IS_LOCAL_CHAIN_ENV);
+
+export const SUPPORTED_CHAINS = getSupportedChainsForEnv(IS_LOCAL_CHAIN_ENV);
 
 export const SEPOLIA_RPC_URL =
   process.env.NEXT_PUBLIC_SEPOLIA_RPC_URL || "https://ethereum-sepolia-rpc.publicnode.com";
 
 export const HARDHAT_RPC_URL =
   process.env.NEXT_PUBLIC_HARDHAT_RPC_URL || "http://127.0.0.1:8545";
+
+export const WALLETCONNECT_CONFIG = evaluateWalletConnectConfig({
+  projectId: process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID,
+  nodeEnv: process.env.NODE_ENV,
+  isLocalChainEnv: IS_LOCAL_CHAIN_ENV,
+});
+
+if (CHAIN_CONFIG_ERROR) {
+  console.error(`[VaultHeist] ${CHAIN_CONFIG_ERROR}`);
+}
+if (WALLETCONNECT_CONFIG.warning) {
+  console.warn(`[VaultHeist] ${WALLETCONNECT_CONFIG.warning}`);
+}
 
 const ADDRESS_REGEX = /^0x[0-9a-fA-F]{40}$/;
 
@@ -39,18 +62,30 @@ export function isContractDeployed(address?: EvmAddress | null): boolean {
   return Boolean(address && address.toLowerCase() !== zeroAddress);
 }
 
-export function getChainById(chainId?: number) {
-  if (chainId === hardhat.id) {
-    return hardhat;
-  }
-  if (chainId === sepolia.id) {
-    return sepolia;
-  }
-  return ACTIVE_CHAIN;
+export function getSupportedChainById(chainId?: number | null): Chain | null {
+  return findSupportedChainById(chainId, SUPPORTED_CHAINS);
+}
+
+/**
+ * Returns the supported chain matching `chainId` when active, or `ACTIVE_CHAIN`
+ * for read-only public views when disconnected. Write/sign operations MUST
+ * validate `useAccount().chainId` strictly against `ACTIVE_CHAIN.id` instead.
+ */
+export function getChainById(chainId?: number): Chain {
+  return getSupportedChainById(chainId) ?? ACTIVE_CHAIN;
 }
 
 export function getRpcUrl(chainId?: number): string {
-  return getChainById(chainId).id === hardhat.id ? HARDHAT_RPC_URL : SEPOLIA_RPC_URL;
+  const targetId = chainId ?? ACTIVE_CHAIN.id;
+  if (IS_LOCAL_CHAIN_ENV && targetId === hardhat.id) {
+    return HARDHAT_RPC_URL;
+  }
+  if (targetId === sepolia.id) {
+    return SEPOLIA_RPC_URL;
+  }
+  throw new Error(
+    `Unsupported chain ID ${targetId}. Active environment requires ${ACTIVE_CHAIN.name} (${ACTIVE_CHAIN.id}).`
+  );
 }
 
 export function getVaultHeistAddress(chainId?: number): EvmAddress {
@@ -69,29 +104,42 @@ export function getHeistLootTokenAddress(chainId?: number): EvmAddress {
   return getContractAddresses(chainId ?? ACTIVE_CHAIN.id).HeistLootToken;
 }
 
-export const wagmiConfig = getDefaultConfig({
+const POPULAR_WALLETS = WALLETCONNECT_CONFIG.enabled
+  ? [metaMaskWallet, walletConnectWallet, rainbowWallet, safeWallet]
+  : [metaMaskWallet, rainbowWallet, safeWallet];
+
+const SHARED_WAGMI_OPTIONS = {
   appName: "Vault Heist",
-  projectId:
-    process.env.NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID ||
-    "00000000000000000000000000000000",
+  projectId: WALLETCONNECT_CONFIG.projectId,
   wallets: [
     {
       groupName: "Popular",
-      wallets: [
-        metaMaskWallet,
-        walletConnectWallet,
-        rainbowWallet,
-        safeWallet,
-      ],
+      wallets: POPULAR_WALLETS,
     },
   ],
-  chains: SUPPORTED_CHAINS,
-  transports: {
-    [sepolia.id]: http(SEPOLIA_RPC_URL),
-    [hardhat.id]: http(HARDHAT_RPC_URL),
-  },
   ssr: true,
   storage: createStorage({
     storage: cookieStorage,
   }),
-});
+};
+
+export const wagmiConfig = IS_LOCAL_CHAIN_ENV
+  ? getDefaultConfig({
+      ...SHARED_WAGMI_OPTIONS,
+      chains: [hardhat, sepolia] as const,
+      transports: {
+        [hardhat.id]: http(HARDHAT_RPC_URL),
+        [sepolia.id]: http(SEPOLIA_RPC_URL, {
+          batch: SEPOLIA_HTTP_BATCH_CONFIG,
+        }),
+      },
+    })
+  : getDefaultConfig({
+      ...SHARED_WAGMI_OPTIONS,
+      chains: [sepolia] as const,
+      transports: {
+        [sepolia.id]: http(SEPOLIA_RPC_URL, {
+          batch: SEPOLIA_HTTP_BATCH_CONFIG,
+        }),
+      },
+    });

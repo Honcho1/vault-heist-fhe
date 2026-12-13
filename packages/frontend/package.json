@@ -8,12 +8,12 @@
     "start": "next start",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/scannerRecovery.test.mjs"
+    "test": "node --test tests/scannerRecovery.test.mjs tests/networkGuard.test.mjs tests/sessionLifecycle.test.mjs tests/decryptSession.test.mjs tests/rpcPolling.test.mjs tests/matchId.test.mjs"
   },
   "dependencies": {
     "@rainbow-me/rainbowkit": "^2.2.4",
     "@tanstack/react-query": "^5.66.0",
-    "@zama-fhe/relayer-sdk": "latest",
+    "@zama-fhe/relayer-sdk": "0.4.1",
     "framer-motion": "^12.4.0",
     "lucide-react": "^0.475.0",
     "next": "^15.3.0",

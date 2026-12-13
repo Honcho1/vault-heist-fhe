@@ -17,10 +17,8 @@ import {
   UserPlus,
   Users,
 } from "lucide-react";
-import { zeroAddress } from "viem";
 import {
   useAccount,
-  useChainId,
   usePublicClient,
   useWriteContract,
 } from "wagmi";
@@ -33,13 +31,13 @@ import { EndgamePodium, TurnRecapModal } from "@/components/TurnRecapModal";
 import { VaultCard } from "@/components/VaultCard";
 import {
   MAX_HEIST_TURNS,
-  SHADOW_BOT_ADDRESS,
   STARTING_HEIST_ENERGY,
   type DecryptedTurnSummary,
   useVaultHeist,
 } from "@/hooks/useVaultHeist";
 import { VAULT_HEIST_ABI } from "@/lib/contracts";
-import { getChainById } from "@/lib/wagmi";
+import { assertTransactionReady } from "@/lib/networkGuard";
+import { ACTIVE_CHAIN, CHAIN_CONFIG_ERROR } from "@/lib/wagmi";
 
 function shortAddr(addr: string): string {
   return `${addr.slice(0, 6)}...${addr.slice(-4)}`;
@@ -58,11 +56,17 @@ export default function MatchArenaPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
-  const { address, isConnected } = useAccount();
-  const chainId = useChainId();
-  const activeChain = useMemo(() => getChainById(chainId), [chainId]);
+  const { address, isConnected, chainId: walletChainId } = useAccount();
+  const activeChain = ACTIVE_CHAIN;
   const publicClient = usePublicClient({ chainId: activeChain.id });
   const { writeContractAsync } = useWriteContract();
+
+  const addressRef = useRef(address);
+  const isConnectedRef = useRef(isConnected);
+  const walletChainIdRef = useRef(walletChainId);
+  addressRef.current = address;
+  isConnectedRef.current = isConnected;
+  walletChainIdRef.current = walletChainId;
 
   const heist = useVaultHeist(id);
   const {
@@ -99,6 +103,7 @@ export default function MatchArenaPage({
     startMultiplayerMatch,
     forceResolveExpiredTurn,
     unlockPrivateState,
+    lockPrivateHud,
     resumeScannerRecovery,
     recoverScannerFromTxHash,
     refetch,
@@ -216,30 +221,37 @@ export default function MatchArenaPage({
   };
 
   const handleJoinMatchFromPage = async () => {
-    if (!match || matchId === null || !isConnected) return;
+    if (!match || matchId === null) return;
     setLobbyError(null);
     setIsJoiningLobby(true);
     try {
-      if (session.useSessionKey) {
-        await session.fundSessionIfNeeded();
-      }
-      const sessionKeyArg =
-        session.useSessionKey && session.sessionAddress
-          ? session.sessionAddress
-          : zeroAddress;
-      const hash = await writeContractAsync({
-        address: vaultHeistAddress,
-        abi: VAULT_HEIST_ABI,
-        functionName: "joinMatch",
-        args: [matchId, sessionKeyArg],
+      assertTransactionReady(() => ({
+        isConnected: isConnectedRef.current,
+        address: addressRef.current,
+        walletChainId: walletChainIdRef.current,
+        expectedChainId: activeChain.id,
+        expectedChainName: activeChain.name,
+        contractAddress: vaultHeistAddress,
+        requireDeployedContract: true,
+        configError: CHAIN_CONFIG_ERROR,
+      }));
+
+      await session.executeMatchAuthorization({
+        submitMatchTx: ({ account, chainId, sessionKeyArg }) =>
+          writeContractAsync({
+            account,
+            address: vaultHeistAddress,
+            abi: VAULT_HEIST_ABI,
+            functionName: "joinMatch",
+            args: [matchId, sessionKeyArg],
+            chainId,
+          }),
+        waitForReceipt: async (hash) => {
+          if (!publicClient) return undefined;
+          return publicClient.waitForTransactionReceipt({ hash });
+        },
       });
-      if (publicClient) {
-        const receipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (receipt.status !== "success") {
-          throw new Error(`joinMatch transaction reverted (${hash}).`);
-        }
-      }
-      await Promise.all([refetch(), session.refreshSessionStatus()]);
+      await refetch();
     } catch (err) {
       setLobbyError(
         err instanceof Error ? err.message : "Failed to join lobby."
@@ -592,12 +604,29 @@ export default function MatchArenaPage({
                   formattedSessionBalance={session.formattedSessionBalance}
                   isSessionFunded={session.isSessionFunded}
                   isSessionAuthorizedOnChain={session.isSessionAuthorizedOnChain}
+                  onChainSessionKey={session.onChainSessionKey}
+                  delegationStatus={session.delegationStatus}
+                  expectedChainId={activeChain.id}
+                  storageError={session.storageError}
+                  archiveError={session.archiveError}
+                  webLocksAvailable={session.webLocksAvailable}
+                  unresolvedOperations={session.unresolvedOperations}
+                  retiredKeys={session.retiredKeys}
+                  isWrongNetwork={session.isWrongNetwork}
                   isFunding={session.isFunding}
+                  isRevoking={session.isRevoking}
+                  isSweeping={session.isSweeping}
+                  isRotating={session.isRotating}
+                  isOperationBusy={session.isOperationBusy}
                   isDeployed={isDeployed}
                   onFundSession={() => session.fundSessionIfNeeded({ force: true })}
-                  onRotateKey={() => {
-                    session.rotateSessionKey();
-                  }}
+                  onRevokeKey={() => session.revokeSessionKey()}
+                  onSweepFunds={(confirmed) => session.sweepSessionFunds(confirmed)}
+                  onSweepRetiredKey={(addr, confirmed) =>
+                    session.sweepRetiredSessionKey(addr, confirmed)
+                  }
+                  onAcknowledgePendingOp={session.acknowledgePendingOperation}
+                  onRotateKey={(opts) => session.rotateSessionKey(opts)}
                   onRefreshStatus={session.refreshSessionStatus}
                 />
               </div>
@@ -831,6 +860,7 @@ export default function MatchArenaPage({
                     onUnlockPrivateHud={async () => {
                       await unlockPrivateState();
                     }}
+                    onLockPrivateHud={lockPrivateHud}
                   />
 
                   <SessionKeyPanel
@@ -843,14 +873,33 @@ export default function MatchArenaPage({
                     isSessionAuthorizedOnChain={
                       session.isSessionAuthorizedOnChain
                     }
+                    onChainSessionKey={session.onChainSessionKey}
+                    delegationStatus={session.delegationStatus}
+                    expectedChainId={activeChain.id}
+                    storageError={session.storageError}
+                    archiveError={session.archiveError}
+                    webLocksAvailable={session.webLocksAvailable}
+                    unresolvedOperations={session.unresolvedOperations}
+                    retiredKeys={session.retiredKeys}
+                    isWrongNetwork={session.isWrongNetwork}
                     isFunding={session.isFunding}
+                    isRevoking={session.isRevoking}
+                    isSweeping={session.isSweeping}
+                    isRotating={session.isRotating}
+                    isOperationBusy={session.isOperationBusy}
                     isDeployed={isDeployed}
                     onFundSession={() =>
                       session.fundSessionIfNeeded({ force: true })
                     }
-                    onRotateKey={() => {
-                      session.rotateSessionKey();
-                    }}
+                    onRevokeKey={() => session.revokeSessionKey()}
+                    onSweepFunds={(confirmed) =>
+                      session.sweepSessionFunds(confirmed)
+                    }
+                    onSweepRetiredKey={(addr, confirmed) =>
+                      session.sweepRetiredSessionKey(addr, confirmed)
+                    }
+                    onAcknowledgePendingOp={session.acknowledgePendingOperation}
+                    onRotateKey={(opts) => session.rotateSessionKey(opts)}
                     onRefreshStatus={session.refreshSessionStatus}
                   />
                 </aside>

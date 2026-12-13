@@ -5,7 +5,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type Hash, type Hex } from "viem";
 import {
   useAccount,
-  useChainId,
   usePublicClient,
   useWriteContract,
 } from "wagmi";
@@ -15,11 +14,17 @@ import {
   type EvmAddress,
 } from "@/lib/contracts";
 import {
-  getChainById,
+  ACTIVE_CHAIN,
+  CHAIN_CONFIG_ERROR,
   getHeistLootTokenAddress,
   getVaultHeistAddress,
   isContractDeployed,
 } from "@/lib/wagmi";
+import {
+  assertTransactionReady,
+  type WalletNetworkContext,
+} from "@/lib/networkGuard";
+import { createVisibilityAwarePoller } from "@/lib/rpcPolling";
 import {
   isZeroHandle,
   readClearBoolean,
@@ -27,6 +32,12 @@ import {
   useFheRelayer,
   type PrivateHandleRequest,
 } from "@/hooks/useFheRelayer";
+import {
+  buildEmptyPrivateHudState,
+  runPostMovePrivateRefresh,
+  withCancellationAwareRetry,
+} from "@/lib/decryptSession";
+import { parsePositiveUint256MatchId } from "@/lib/matchId";
 import {
   MIN_TX_GAS_BALANCE,
   useSessionSigner,
@@ -205,48 +216,7 @@ const INITIAL_SCANNER_RECOVERY_STATE: ScannerRecoveryUiState = {
 function normalizeMatchId(
   matchId: bigint | number | string | null | undefined
 ): bigint | null {
-  if (matchId === null || matchId === undefined) {
-    return null;
-  }
-  try {
-    const parsed = typeof matchId === "bigint" ? matchId : BigInt(matchId);
-    return parsed > 0n ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function isUserRejectedError(err: unknown): boolean {
-  if (!(err instanceof Error)) {
-    return false;
-  }
-  const msg = err.message.toLowerCase();
-  return (
-    msg.includes("user rejected") ||
-    msg.includes("user denied") ||
-    msg.includes("rejected the request") ||
-    msg.includes("action_rejected")
-  );
-}
-
-async function withRelayerRetry<T>(
-  fn: () => Promise<T>,
-  maxAttempts = 3,
-  delayMs = 1500
-): Promise<T> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastErr = err;
-      if (isUserRejectedError(err) || attempt === maxAttempts) {
-        throw err;
-      }
-      await new Promise((resolve) => setTimeout(resolve, delayMs * attempt));
-    }
-  }
-  throw lastErr;
+  return parsePositiveUint256MatchId(matchId);
 }
 
 function buildVaultOutcomes(
@@ -315,12 +285,18 @@ export function useVaultHeist(
   const pollIntervalMs = options?.pollIntervalMs ?? 4000;
   const matchId = useMemo(() => normalizeMatchId(rawMatchId), [rawMatchId]);
 
-  const { address, isConnected } = useAccount();
-  const chainId = useChainId();
-  const activeChain = useMemo(() => getChainById(chainId), [chainId]);
+  const { address, isConnected, chainId: walletChainId } = useAccount();
+  const activeChain = ACTIVE_CHAIN;
   const publicClient = usePublicClient({ chainId: activeChain.id });
   const queryClient = useQueryClient();
   const { writeContractAsync } = useWriteContract();
+
+  const addressRef = useRef(address);
+  const isConnectedRef = useRef(isConnected);
+  const walletChainIdRef = useRef(walletChainId);
+  addressRef.current = address;
+  isConnectedRef.current = isConnected;
+  walletChainIdRef.current = walletChainId;
 
   const vaultHeistAddress = useMemo(
     () => getVaultHeistAddress(activeChain.id),
@@ -332,6 +308,20 @@ export function useVaultHeist(
   );
   const isDeployed = isContractDeployed(vaultHeistAddress);
 
+  const getLatestTxContext = useCallback(
+    (): WalletNetworkContext => ({
+      isConnected: isConnectedRef.current,
+      address: addressRef.current,
+      walletChainId: walletChainIdRef.current,
+      expectedChainId: activeChain.id,
+      expectedChainName: activeChain.name,
+      contractAddress: vaultHeistAddress,
+      requireDeployedContract: true,
+      configError: CHAIN_CONFIG_ERROR,
+    }),
+    [activeChain.id, activeChain.name, vaultHeistAddress]
+  );
+
   const session = useSessionSigner();
   const relayer = useFheRelayer({ autoInit: true });
 
@@ -341,14 +331,9 @@ export function useVaultHeist(
   const [actionError, setActionError] = useState<string | null>(null);
   const [lastTxHash, setLastTxHash] = useState<Hash | null>(null);
 
-  const [privateHud, setPrivateHud] = useState<DecryptedPlayerHud>({
-    energy: null,
-    loot: null,
-    smokeBombUsed: null,
-    scannedTurn: null,
-    scannedMysteryLoot: null,
-    cLootBalance: null,
-  });
+  const [privateHud, setPrivateHud] = useState<DecryptedPlayerHud>(
+    buildEmptyPrivateHudState
+  );
   const [decryptedTurns, setDecryptedTurns] = useState<
     Record<number, DecryptedTurnSummary>
   >({});
@@ -469,6 +454,7 @@ export function useVaultHeist(
   const matchQuery = useQuery({
     queryKey,
     enabled: Boolean(publicClient && isDeployed && matchId !== null),
+    refetchIntervalInBackground: false,
     refetchInterval: (query) => {
       const data = query.state.data as VaultHeistOnChainSnapshot | null | undefined;
       if (data?.match.status === 2) {
@@ -770,116 +756,111 @@ export function useVaultHeist(
     const capturedMatchKey = matchKey;
     const controller = new AbortController();
     let lastBlock: bigint | null = null;
-    let inFlight = false;
 
     const runPoll = async () => {
-      if (inFlight || controller.signal.aborted) {
+      if (controller.signal.aborted) {
         return;
       }
-      inFlight = true;
-      try {
-        const step = await pollVaultHeistEventsStep({
-          client: publicClient as unknown as ScannerRecoveryClient,
-          address: vaultHeistAddress,
-          abi: VAULT_HEIST_ABI,
-          lastBlock,
-          signal: controller.signal,
-        });
+      const step = await pollVaultHeistEventsStep({
+        client: publicClient as unknown as ScannerRecoveryClient,
+        address: vaultHeistAddress,
+        abi: VAULT_HEIST_ABI,
+        lastBlock,
+        signal: controller.signal,
+      });
+
+      if (
+        controller.signal.aborted ||
+        activeMatchKeyRef.current !== capturedMatchKey
+      ) {
+        return;
+      }
+
+      lastBlock = step.nextLastBlock;
+
+      if (step.reorgDetected) {
+        resolvedTurnsCacheRef.current.clear();
+        invalidateMatch();
+        return;
+      }
+
+      let shouldInvalidate = step.gapTooLarge;
+
+      for (const rawLog of step.logs) {
+        const log = rawLog as typeof rawLog & {
+          eventName?: string;
+          args?: {
+            matchId?: bigint;
+            player?: EvmAddress;
+            turn?: number | bigint;
+          };
+        };
+        if (log.removed) {
+          continue;
+        }
+        const eventName = log.eventName;
+        if (!eventName || !WATCHED_VAULT_HEIST_EVENT_NAMES.has(eventName)) {
+          continue;
+        }
+        if (log.args?.matchId !== matchId) {
+          continue;
+        }
+
+        shouldInvalidate = true;
 
         if (
-          controller.signal.aborted ||
-          activeMatchKeyRef.current !== capturedMatchKey
+          eventName === "MatchCreated" &&
+          typeof log.blockNumber === "bigint"
         ) {
-          return;
+          writePersistedMatchAnchor({
+            chainId: activeChain.id,
+            contractAddress: vaultHeistAddress,
+            matchId,
+            createdBlockNumber: log.blockNumber,
+            createdBlockHash: log.blockHash ?? null,
+            createdTxHash: log.transactionHash ?? null,
+          });
         }
 
-        lastBlock = step.nextLastBlock;
-
-        if (step.reorgDetected) {
-          resolvedTurnsCacheRef.current.clear();
-          invalidateMatch();
-          return;
-        }
-
-        let shouldInvalidate = step.gapTooLarge;
-
-        for (const rawLog of step.logs) {
-          const log = rawLog as typeof rawLog & {
-            eventName?: string;
-            args?: {
-              matchId?: bigint;
-              player?: EvmAddress;
-              turn?: number | bigint;
-            };
-          };
-          if (log.removed) {
-            continue;
-          }
-          const eventName = log.eventName;
-          if (!eventName || !WATCHED_VAULT_HEIST_EVENT_NAMES.has(eventName)) {
-            continue;
-          }
-          if (log.args?.matchId !== matchId) {
-            continue;
-          }
-
-          shouldInvalidate = true;
-
-          if (
-            eventName === "MatchCreated" &&
-            typeof log.blockNumber === "bigint"
-          ) {
-            writePersistedMatchAnchor({
-              chainId: activeChain.id,
-              contractAddress: vaultHeistAddress,
-              matchId,
-              createdBlockNumber: log.blockNumber,
-              createdBlockHash: log.blockHash ?? null,
-              createdTxHash: log.transactionHash ?? null,
-            });
-          }
-
-          if (eventName === "ScannerActivated" && scannerIdentity) {
-            const decoded = decodeScannerActivatedFromLog(
-              log,
-              scannerIdentity,
-              "watcher"
-            );
-            if (decoded) {
-              writePersistedScannerMetadata(decoded);
-              clearPersistedScannerRecoveryCursor(scannerIdentity);
-              if (activeMatchKeyRef.current === capturedMatchKey) {
-                scannedTurnLocalRef.current = decoded.turn;
-                setScannerRecovery((prev) => ({
-                  ...prev,
-                  metadata: decoded,
-                  error: null,
-                }));
-                setPrivateHud((prev) => ({
-                  ...prev,
-                  scannedTurn: decoded.turn,
-                }));
-              }
+        if (eventName === "ScannerActivated" && scannerIdentity) {
+          const decoded = decodeScannerActivatedFromLog(
+            log,
+            scannerIdentity,
+            "watcher"
+          );
+          if (decoded) {
+            writePersistedScannerMetadata(decoded);
+            clearPersistedScannerRecoveryCursor(scannerIdentity);
+            if (activeMatchKeyRef.current === capturedMatchKey) {
+              scannedTurnLocalRef.current = decoded.turn;
+              setScannerRecovery((prev) => ({
+                ...prev,
+                metadata: decoded,
+                error: null,
+              }));
+              setPrivateHud((prev) => ({
+                ...prev,
+                scannedTurn: decoded.turn,
+              }));
             }
           }
         }
+      }
 
-        if (shouldInvalidate) {
-          invalidateMatch();
-        }
-      } finally {
-        inFlight = false;
+      if (shouldInvalidate) {
+        invalidateMatch();
       }
     };
 
-    void runPoll();
-    const timer = window.setInterval(() => {
-      void runPoll();
-    }, pollIntervalMs);
+    const poller = createVisibilityAwarePoller({
+      intervalMs: pollIntervalMs,
+      onPoll: runPoll,
+      runImmediately: true,
+    });
 
     return () => {
       controller.abort();
-      window.clearInterval(timer);
+      poller.stop();
     };
   }, [
     watchEnabled,
@@ -918,11 +899,16 @@ export function useVaultHeist(
       const capturedMatchKey = activeMatchKeyRef.current;
 
       try {
-        const publicResult = await withRelayerRetry(() =>
-          relayer.decryptPublicRoundSummary([
-            ...turnHandles.vaultWinnerCodeHandles,
-            turnHandles.revealedMysteryLootHandle,
-          ])
+        const publicResult = await withCancellationAwareRetry(
+          () =>
+            relayer.decryptPublicRoundSummary([
+              ...turnHandles.vaultWinnerCodeHandles,
+              turnHandles.revealedMysteryLootHandle,
+            ]),
+          {
+            isContextValid: () => activeMatchKeyRef.current === capturedMatchKey,
+            getCancellationReason: () => "match_changed",
+          }
         );
 
         const winnerCodes: [number, number, number] = [
@@ -999,8 +985,12 @@ export function useVaultHeist(
       const capturedMatchKey = activeMatchKeyRef.current;
 
       try {
-        const publicResult = await withRelayerRetry(() =>
-          relayer.decryptPublicRoundSummary(rawFinal.scoreHandles)
+        const publicResult = await withCancellationAwareRetry(
+          () => relayer.decryptPublicRoundSummary(rawFinal.scoreHandles),
+          {
+            isContextValid: () => activeMatchKeyRef.current === capturedMatchKey,
+            getCancellationReason: () => "match_changed",
+          }
         );
 
         const unsorted = rawFinal.players.map((player, idx) => ({
@@ -1043,13 +1033,47 @@ export function useVaultHeist(
     [relayer, address]
   );
 
+  const decryptEpochRef = useRef<number>(relayer.decryptEpoch);
+  decryptEpochRef.current = relayer.decryptEpoch;
+  const manuallyLockedRef = useRef<boolean>(relayer.isManuallyLocked);
+  manuallyLockedRef.current = relayer.isManuallyLocked;
+
+  // Clear decrypted private HUD state whenever wallet disconnects, account/chain switches, or user locks HUD.
+  // Public scanner metadata in localStorage is intentionally preserved for same-account reload recovery.
+  useEffect(() => {
+    lastPrivateFingerprintRef.current = "";
+    setPrivateHud((prev) => ({
+      ...buildEmptyPrivateHudState(),
+      scannedTurn:
+        isConnected && address ? prev.scannedTurn : null,
+    }));
+  }, [isConnected, address, walletChainId, relayer.decryptEpoch]);
+
+  const lockPrivateHud = useCallback(() => {
+    relayer.clearDecryptSession({ manualLock: true });
+    lastPrivateFingerprintRef.current = "";
+    setPrivateHud((prev) => ({
+      ...buildEmptyPrivateHudState(),
+      scannedTurn: prev.scannedTurn,
+    }));
+  }, [relayer]);
+
   const decryptPrivateForSnapshot = useCallback(
     async (
       targetSnapshot: VaultHeistOnChainSnapshot,
-      optionsArg?: { force?: boolean; extraMysteryHandle?: Hex | null; scannedTurnOverride?: number | null }
+      optionsArg?: {
+        force?: boolean;
+        interactive?: boolean;
+        extraMysteryHandle?: Hex | null;
+        scannedTurnOverride?: number | null;
+      }
     ): Promise<DecryptedPlayerHud | null> => {
       const ps = targetSnapshot.playerState;
       if (!ps || !isConnected || !address) {
+        return null;
+      }
+      const interactive = optionsArg?.interactive ?? true;
+      if (!interactive && manuallyLockedRef.current) {
         return null;
       }
 
@@ -1112,8 +1136,39 @@ export function useVaultHeist(
       }
 
       const capturedMatchKey = activeMatchKeyRef.current;
-      const clearValues = await withRelayerRetry(() =>
-        relayer.decryptPrivateHandles(requests)
+      const capturedDecryptEpoch = decryptEpochRef.current;
+      const capturedAddress = address.toLowerCase();
+      const capturedChainId = walletChainId;
+
+      const isStillCurrent = () =>
+        activeMatchKeyRef.current === capturedMatchKey &&
+        decryptEpochRef.current === capturedDecryptEpoch &&
+        isConnectedRef.current &&
+        addressRef.current?.toLowerCase() === capturedAddress &&
+        walletChainIdRef.current === capturedChainId &&
+        (interactive || !manuallyLockedRef.current);
+
+      const getCancelReason = () => {
+        if (manuallyLockedRef.current) return "manual_lock" as const;
+        if (!isConnectedRef.current) return "disconnected" as const;
+        if (addressRef.current?.toLowerCase() !== capturedAddress) {
+          return "account_changed" as const;
+        }
+        if (walletChainIdRef.current !== capturedChainId) {
+          return "chain_changed" as const;
+        }
+        if (activeMatchKeyRef.current !== capturedMatchKey) {
+          return "match_changed" as const;
+        }
+        return "epoch_invalidated" as const;
+      };
+
+      const clearValues = await withCancellationAwareRetry(
+        () => relayer.decryptPrivateHandles(requests, { interactive }),
+        {
+          isContextValid: isStillCurrent,
+          getCancellationReason: getCancelReason,
+        }
       );
 
       const nextHud: DecryptedPlayerHud = {
@@ -1130,7 +1185,14 @@ export function useVaultHeist(
           : null,
       };
 
-      if (activeMatchKeyRef.current === capturedMatchKey) {
+      const contextStillValid =
+        activeMatchKeyRef.current === capturedMatchKey &&
+        decryptEpochRef.current === capturedDecryptEpoch &&
+        isConnectedRef.current &&
+        addressRef.current?.toLowerCase() === capturedAddress &&
+        walletChainIdRef.current === capturedChainId;
+
+      if (contextStillValid) {
         lastPrivateFingerprintRef.current = fingerprint;
         setPrivateHud((prev) => ({
           energy: nextHud.energy ?? prev.energy,
@@ -1148,6 +1210,7 @@ export function useVaultHeist(
     [
       address,
       isConnected,
+      walletChainId,
       vaultHeistAddress,
       heistLootTokenAddress,
       relayer,
@@ -1677,16 +1740,20 @@ export function useVaultHeist(
       !snapshot?.playerState ||
       !relayer.isReady ||
       !relayer.hasCachedDecryptSession ||
+      relayer.isManuallyLocked ||
       snapshot.match.status === 0
     ) {
       return;
     }
 
-    void decryptPrivateForSnapshot(snapshot).catch(() => null);
+    void decryptPrivateForSnapshot(snapshot, { interactive: false }).catch(
+      () => null
+    );
   }, [
     snapshot,
     relayer.isReady,
     relayer.hasCachedDecryptSession,
+    relayer.isManuallyLocked,
     decryptPrivateForSnapshot,
   ]);
 
@@ -1702,6 +1769,7 @@ export function useVaultHeist(
     try {
       const hud = await decryptPrivateForSnapshot(currentSnapshot, {
         force: true,
+        interactive: true,
       });
       setExecutionPhase("idle");
       setExecutionDetail("");
@@ -1780,7 +1848,8 @@ export function useVaultHeist(
     if (matchId === null) {
       throw new Error("Invalid match ID.");
     }
-    if (!isConnected || !address || !scannerIdentity) {
+    const txCtx = assertTransactionReady(() => getLatestTxContext());
+    if (!scannerIdentity) {
       throw new Error("Connect your wallet before activating the Scanner.");
     }
     if (!snapshot || snapshot.match.status !== 1) {
@@ -1799,6 +1868,11 @@ export function useVaultHeist(
     try {
       setExecutionPhase("executing");
       setExecutionDetail(EXECUTION_PHASE_LABELS.executing);
+
+      const postCtx = assertTransactionReady(() => getLatestTxContext());
+      if (postCtx.account.toLowerCase() !== txCtx.account.toLowerCase()) {
+        throw new Error("Wallet account changed before Scanner activation.");
+      }
 
       const txResult = await session.writeWithSessionKey({
         functionName: "activateScanner",
@@ -1894,6 +1968,7 @@ export function useVaultHeist(
           },
           {
             force: true,
+            interactive: true,
             extraMysteryHandle: targetHandle,
             scannedTurnOverride: confirmedTurn,
           }
@@ -1924,11 +1999,10 @@ export function useVaultHeist(
     }
   }, [
     matchId,
-    isConnected,
-    address,
     scannerIdentity,
     snapshot,
     session,
+    getLatestTxContext,
     publicClient,
     vaultHeistAddress,
     matchQuery,
@@ -1951,16 +2025,16 @@ export function useVaultHeist(
       if (matchId === null) {
         throw new Error("Invalid match ID.");
       }
-      if (!isConnected || !address) {
-        throw new Error("Connect your wallet before locking your heist move.");
-      }
+      const preEncryptCtx = assertTransactionReady(() => getLatestTxContext());
       if (!snapshot || snapshot.match.status !== 1) {
         throw new Error("Match must be active to lock a heist move.");
       }
       if (!snapshot.playerState?.joined) {
         throw new Error("You are not a participant in this match.");
       }
-      if (snapshot.submittedByPlayer[address.toLowerCase()]) {
+      if (
+        snapshot.submittedByPlayer[preEncryptCtx.account.toLowerCase()]
+      ) {
         throw new Error("You have already locked a move for this turn.");
       }
 
@@ -1982,6 +2056,17 @@ export function useVaultHeist(
           smoke
         );
 
+        // Revalidate wallet account & active chain immediately after async encryption
+        const preSubmitCtx = assertTransactionReady(() => getLatestTxContext());
+        if (
+          preSubmitCtx.account.toLowerCase() !==
+          preEncryptCtx.account.toLowerCase()
+        ) {
+          throw new Error(
+            "Wallet account changed during move encryption. Please retry."
+          );
+        }
+
         // Phase 2: Homomorphic execution on Sepolia
         setExecutionPhase("executing");
         setExecutionDetail(EXECUTION_PHASE_LABELS.executing);
@@ -1990,7 +2075,7 @@ export function useVaultHeist(
           functionName: "submitMove",
           args: [
             matchId,
-            address,
+            preSubmitCtx.account,
             encrypted.targetVaultHandle,
             encrypted.bidAmountHandle,
             encrypted.useSmokeBombHandle,
@@ -1998,6 +2083,8 @@ export function useVaultHeist(
           ],
           waitForReceipt: true,
           forceMainWallet,
+          expectedSignerAddress: signerAddress,
+          allowMainWalletFallback: forceMainWallet,
         });
         setLastTxHash(txResult.hash);
 
@@ -2030,14 +2117,13 @@ export function useVaultHeist(
             );
           }
 
-          if (turnResolved && updatedSnapshot.playerState) {
-            await decryptPrivateForSnapshot(updatedSnapshot, {
-              force: true,
-            }).catch(() => {
-              // Keep turn summary visible even if user cancels optional EIP-712 prompt
-              return null;
-            });
-          }
+          await runPostMovePrivateRefresh({
+            turnResolved,
+            hasPlayerState: Boolean(updatedSnapshot.playerState),
+            isManuallyLocked: manuallyLockedRef.current,
+            decryptPrivate: (opts) =>
+              decryptPrivateForSnapshot(updatedSnapshot, opts),
+          });
         }
 
         setExecutionPhase("idle");
@@ -2061,8 +2147,7 @@ export function useVaultHeist(
     },
     [
       matchId,
-      isConnected,
-      address,
+      getLatestTxContext,
       snapshot,
       resolveActiveMoveSigner,
       relayer,
@@ -2080,6 +2165,7 @@ export function useVaultHeist(
     if (matchId === null) {
       throw new Error("Invalid match ID.");
     }
+    assertTransactionReady(() => getLatestTxContext());
 
     try {
       setExecutionPhase("executing");
@@ -2106,29 +2192,31 @@ export function useVaultHeist(
       setExecutionDetail(message);
       throw err;
     }
-  }, [matchId, session, matchQuery]);
+  }, [matchId, getLatestTxContext, session, matchQuery]);
 
   const forceResolveExpiredTurn = useCallback(async () => {
     setActionError(null);
     if (matchId === null) {
       throw new Error("Invalid match ID.");
     }
-    if (!isConnected || !address) {
-      throw new Error("Connect your wallet to force-resolve an expired turn.");
-    }
-    if (!isDeployed) {
-      throw new Error("VaultHeist contract is not deployed on this network.");
-    }
+    const preSendCtx = assertTransactionReady(() => getLatestTxContext());
 
     try {
       setExecutionPhase("executing");
       setExecutionDetail(EXECUTION_PHASE_LABELS.executing);
 
+      const postCtx = assertTransactionReady(() => getLatestTxContext());
+      if (postCtx.account.toLowerCase() !== preSendCtx.account.toLowerCase()) {
+        throw new Error("Wallet account changed before force-resolve transaction.");
+      }
+
       const hash = await writeContractAsync({
+        account: postCtx.account,
         address: vaultHeistAddress,
         abi: VAULT_HEIST_ABI,
         functionName: "forceResolveExpiredTurn",
         args: [matchId],
+        chainId: activeChain.id,
       });
       setLastTxHash(hash);
 
@@ -2155,9 +2243,8 @@ export function useVaultHeist(
     }
   }, [
     matchId,
-    isConnected,
-    address,
-    isDeployed,
+    getLatestTxContext,
+    activeChain.id,
     writeContractAsync,
     vaultHeistAddress,
     publicClient,
@@ -2233,6 +2320,7 @@ export function useVaultHeist(
     startMultiplayerMatch,
     forceResolveExpiredTurn,
     unlockPrivateState,
+    lockPrivateHud,
     resumeScannerRecovery,
     recoverScannerFromTxHash,
     refetch: matchQuery.refetch,

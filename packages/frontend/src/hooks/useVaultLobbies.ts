@@ -2,10 +2,10 @@
 
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useChainId, usePublicClient } from "wagmi";
+import { usePublicClient } from "wagmi";
 import { VAULT_HEIST_ABI, type EvmAddress } from "@/lib/contracts";
 import {
-  getChainById,
+  ACTIVE_CHAIN,
   getVaultHeistAddress,
   isContractDeployed,
 } from "@/lib/wagmi";
@@ -25,8 +25,7 @@ export interface VaultMatch {
 const MAX_RECENT_MATCHES = 20n;
 
 export function useVaultLobbies() {
-  const chainId = useChainId();
-  const activeChain = useMemo(() => getChainById(chainId), [chainId]);
+  const activeChain = ACTIVE_CHAIN;
   const publicClient = usePublicClient({ chainId: activeChain.id });
 
   const vaultHeistAddress = useMemo(
@@ -39,6 +38,7 @@ export function useVaultLobbies() {
     queryKey: ["vault-lobbies", activeChain.id, vaultHeistAddress],
     enabled: Boolean(publicClient) && isDeployed,
     refetchInterval: 8000,
+    refetchIntervalInBackground: false,
     queryFn: async (): Promise<{ nextMatchId: bigint; matches: VaultMatch[] }> => {
       if (!publicClient || !isDeployed) {
         return { nextMatchId: 1n, matches: [] };

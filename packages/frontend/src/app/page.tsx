@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import {
@@ -15,26 +15,52 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import { parseEventLogs, zeroAddress } from "viem";
-import { useAccount, useChainId, usePublicClient, useWriteContract } from "wagmi";
+import { parseEventLogs } from "viem";
+import { useAccount, usePublicClient, useWriteContract } from "wagmi";
 import { HeistHeader } from "@/components/HeistHeader";
 import { LobbyList } from "@/components/LobbyList";
 import { SessionKeyPanel } from "@/components/SessionKeyPanel";
 import { useSessionSigner } from "@/hooks/useSessionSigner";
 import { useVaultLobbies } from "@/hooks/useVaultLobbies";
 import { VAULT_HEIST_ABI } from "@/lib/contracts";
+import {
+  assertTransactionReady,
+  validateWalletNetworkContext,
+} from "@/lib/networkGuard";
 import { writePersistedMatchAnchor } from "@/lib/scannerRecovery";
-import { getChainById, getVaultHeistAddress, isContractDeployed } from "@/lib/wagmi";
+import {
+  ACTIVE_CHAIN,
+  CHAIN_CONFIG_ERROR,
+  getVaultHeistAddress,
+  isContractDeployed,
+} from "@/lib/wagmi";
 
 export default function LobbyPage() {
-  const { isConnected } = useAccount();
-  const chainId = useChainId();
-  const activeChain = getChainById(chainId);
+  const { address, isConnected, chainId: walletChainId } = useAccount();
+  const activeChain = ACTIVE_CHAIN;
   const publicClient = usePublicClient({ chainId: activeChain.id });
   const { writeContractAsync } = useWriteContract();
 
+  const addressRef = useRef(address);
+  const isConnectedRef = useRef(isConnected);
+  const walletChainIdRef = useRef(walletChainId);
+  addressRef.current = address;
+  isConnectedRef.current = isConnected;
+  walletChainIdRef.current = walletChainId;
+
   const vaultHeistAddress = getVaultHeistAddress(activeChain.id);
   const isDeployed = isContractDeployed(vaultHeistAddress);
+
+  const getLatestTxContext = () => ({
+    isConnected: isConnectedRef.current,
+    address: addressRef.current,
+    walletChainId: walletChainIdRef.current,
+    expectedChainId: activeChain.id,
+    expectedChainName: activeChain.name,
+    contractAddress: vaultHeistAddress,
+    requireDeployedContract: true,
+    configError: CHAIN_CONFIG_ERROR,
+  });
 
   const session = useSessionSigner();
   const lobbies = useVaultLobbies();
@@ -47,24 +73,12 @@ export default function LobbyPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [createdMatchId, setCreatedMatchId] = useState<bigint | null>(null);
 
-  const resolveSessionKeyArg = () => {
-    if (session.useSessionKey && session.sessionAddress) {
-      return session.sessionAddress;
-    }
-    return zeroAddress;
-  };
-
   const ensurePreFlight = (): boolean => {
     setErrorMessage(null);
     setStatusMessage(null);
-    if (!isConnected) {
-      setErrorMessage("Connect your wallet in the top bar to launch or join a heist.");
-      return false;
-    }
-    if (!isDeployed) {
-      setErrorMessage(
-        `VaultHeist is not deployed on ${activeChain.name}. Deploy contracts or set NEXT_PUBLIC_VAULT_HEIST_ADDRESS.`
-      );
+    const validation = validateWalletNetworkContext(getLatestTxContext());
+    if (!validation.ok) {
+      setErrorMessage(validation.message);
       return false;
     }
     return true;
@@ -72,36 +86,41 @@ export default function LobbyPage() {
 
   const handleCreateMatch = async (vsShadowBot: boolean) => {
     if (!ensurePreFlight()) return;
+    assertTransactionReady(getLatestTxContext);
 
     setPendingAction(vsShadowBot ? "solo" : "multiplayer");
     setCreatedMatchId(null);
 
     try {
-      if (session.useSessionKey) {
-        setStatusMessage("1/2 Checking ephemeral session key gas balance...");
-        await session.fundSessionIfNeeded();
-      }
-
-      setStatusMessage(
-        vsShadowBot
-          ? "2/2 Launching Instant Solo Heist vs. Shadow Bot..."
-          : "2/2 Opening Multiplayer Lobby on-chain..."
-      );
-
-      const sessionKeyArg = resolveSessionKeyArg();
-      const hash = await writeContractAsync({
-        address: vaultHeistAddress,
-        abi: VAULT_HEIST_ABI,
-        functionName: "createMatch",
-        args: [vsShadowBot, sessionKeyArg],
+      const authResult = await session.executeMatchAuthorization({
+        onBeforeFund: () => {
+          setStatusMessage("1/2 Checking ephemeral session key gas balance...");
+        },
+        onBeforeSubmit: () => {
+          setStatusMessage(
+            vsShadowBot
+              ? "2/2 Launching Instant Solo Heist vs. Shadow Bot..."
+              : "2/2 Opening Multiplayer Lobby on-chain..."
+          );
+        },
+        submitMatchTx: ({ account, chainId, sessionKeyArg }) =>
+          writeContractAsync({
+            account,
+            address: vaultHeistAddress,
+            abi: VAULT_HEIST_ABI,
+            functionName: "createMatch",
+            args: [vsShadowBot, sessionKeyArg],
+            chainId,
+          }),
+        waitForReceipt: async (hash) => {
+          if (!publicClient) return undefined;
+          return publicClient.waitForTransactionReceipt({ hash });
+        },
       });
 
       let newMatchId: bigint | null = null;
-      if (publicClient) {
-        const receipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (receipt.status !== "success") {
-          throw new Error(`createMatch transaction reverted (${hash}).`);
-        }
+      const receipt = authResult.receipt;
+      if (receipt) {
         const contractLogs = receipt.logs.filter(
           (log) =>
             log.removed !== true &&
@@ -126,7 +145,7 @@ export default function LobbyPage() {
         }
       }
 
-      await Promise.all([lobbies.refetch(), session.refreshSessionStatus()]);
+      await lobbies.refetch();
 
       setStatusMessage(
         newMatchId !== null
@@ -147,32 +166,35 @@ export default function LobbyPage() {
 
   const handleJoinMatch = async (matchId: bigint) => {
     if (!ensurePreFlight()) return;
+    assertTransactionReady(getLatestTxContext);
 
     setPendingAction("join");
     setPendingMatchId(matchId);
 
     try {
-      if (session.useSessionKey) {
-        setStatusMessage("1/2 Checking ephemeral session key gas balance...");
-        await session.fundSessionIfNeeded();
-      }
-
-      setStatusMessage(`2/2 Joining Lobby #${matchId.toString()}...`);
-      const hash = await writeContractAsync({
-        address: vaultHeistAddress,
-        abi: VAULT_HEIST_ABI,
-        functionName: "joinMatch",
-        args: [matchId, resolveSessionKeyArg()],
+      await session.executeMatchAuthorization({
+        onBeforeFund: () => {
+          setStatusMessage("1/2 Checking ephemeral session key gas balance...");
+        },
+        onBeforeSubmit: () => {
+          setStatusMessage(`2/2 Joining Lobby #${matchId.toString()}...`);
+        },
+        submitMatchTx: ({ account, chainId, sessionKeyArg }) =>
+          writeContractAsync({
+            account,
+            address: vaultHeistAddress,
+            abi: VAULT_HEIST_ABI,
+            functionName: "joinMatch",
+            args: [matchId, sessionKeyArg],
+            chainId,
+          }),
+        waitForReceipt: async (hash) => {
+          if (!publicClient) return undefined;
+          return publicClient.waitForTransactionReceipt({ hash });
+        },
       });
 
-      if (publicClient) {
-        const receipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (receipt.status !== "success") {
-          throw new Error(`joinMatch transaction reverted (${hash}).`);
-        }
-      }
-
-      await Promise.all([lobbies.refetch(), session.refreshSessionStatus()]);
+      await lobbies.refetch();
       setCreatedMatchId(matchId);
       setStatusMessage(`Joined Lobby #${matchId.toString()} successfully.`);
     } catch (err) {
@@ -433,12 +455,29 @@ export default function LobbyPage() {
               formattedSessionBalance={session.formattedSessionBalance}
               isSessionFunded={session.isSessionFunded}
               isSessionAuthorizedOnChain={session.isSessionAuthorizedOnChain}
+              onChainSessionKey={session.onChainSessionKey}
+              delegationStatus={session.delegationStatus}
+              expectedChainId={activeChain.id}
+              storageError={session.storageError}
+              archiveError={session.archiveError}
+              webLocksAvailable={session.webLocksAvailable}
+              unresolvedOperations={session.unresolvedOperations}
+              retiredKeys={session.retiredKeys}
+              isWrongNetwork={session.isWrongNetwork}
               isFunding={session.isFunding}
+              isRevoking={session.isRevoking}
+              isSweeping={session.isSweeping}
+              isRotating={session.isRotating}
+              isOperationBusy={session.isOperationBusy}
               isDeployed={isDeployed}
               onFundSession={() => session.fundSessionIfNeeded({ force: true })}
-              onRotateKey={() => {
-                session.rotateSessionKey();
-              }}
+              onRevokeKey={() => session.revokeSessionKey()}
+              onSweepFunds={(confirmed) => session.sweepSessionFunds(confirmed)}
+              onSweepRetiredKey={(addr, confirmed) =>
+                session.sweepRetiredSessionKey(addr, confirmed)
+              }
+              onAcknowledgePendingOp={session.acknowledgePendingOperation}
+              onRotateKey={(opts) => session.rotateSessionKey(opts)}
               onRefreshStatus={session.refreshSessionStatus}
             />
           </div>

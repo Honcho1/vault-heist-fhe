@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bytesToHex, getAddress, isHex, zeroHash, type Hex } from "viem";
-import { useAccount, useChainId, useSignTypedData } from "wagmi";
+import { useAccount, useSignTypedData } from "wagmi";
 import { sepolia } from "wagmi/chains";
 import type {
   ClearValueType,
@@ -12,16 +12,40 @@ import type {
 } from "@zama-fhe/relayer-sdk/web";
 import type { EvmAddress } from "@/lib/contracts";
 import {
+  DecryptCancelledError,
+  InFlightSignatureCoordinator,
+  clearAllDecryptSessions,
+  evaluateWalletDecryptSessionTransition,
+  getDecryptSessionStorageKey,
+  isDecryptEpochCurrent,
+  pruneIncompatibleDecryptSessions,
+  type DecryptCancelReason,
+  type DecryptContextSnapshot,
+} from "@/lib/decryptSession";
+import { assertDecryptContextReady } from "@/lib/networkGuard";
+import {
+  ACTIVE_CHAIN,
+  CHAIN_CONFIG_ERROR,
   getHeistLootTokenAddress,
   getVaultHeistAddress,
   isContractDeployed,
   SEPOLIA_RPC_URL,
 } from "@/lib/wagmi";
 
-const DECRYPT_SESSION_STORAGE_PREFIX = "vault-heist:fhe-decrypt-sig:v1:";
 const DEFAULT_DURATION_DAYS = 1;
 const EXPIRY_SAFETY_BUFFER_SECONDS = 300;
 const CLOCK_SKEW_BUFFER_SECONDS = 5;
+
+function getDefaultSessionStorage(): Storage | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
 
 export interface CachedDecryptSession {
   publicKey: string;
@@ -65,7 +89,8 @@ let sdkModulePromise: Promise<typeof import("@zama-fhe/relayer-sdk/web")> | null
   null;
 let sdkWasmInitPromise: Promise<boolean> | null = null;
 const instanceCache = new Map<string, Promise<FhevmInstance>>();
-const inFlightSignatureCache = new Map<string, Promise<CachedDecryptSession>>();
+const signatureCoordinator =
+  new InFlightSignatureCoordinator<CachedDecryptSession>();
 
 async function loadRelayerSdk() {
   if (typeof window === "undefined") {
@@ -183,10 +208,6 @@ function normalizeClearValuesMap(
   return normalized;
 }
 
-function getSessionStorageKey(chainId: number, userAddress: EvmAddress): string {
-  return `${DECRYPT_SESSION_STORAGE_PREFIX}${chainId}:${userAddress.toLowerCase()}`;
-}
-
 function isDecryptSessionValid(
   session: CachedDecryptSession,
   userAddress: EvmAddress,
@@ -230,12 +251,13 @@ function readCachedDecryptSession(
   userAddress: EvmAddress,
   requiredContracts: readonly EvmAddress[]
 ): CachedDecryptSession | null {
-  if (typeof window === "undefined") {
+  const storage = getDefaultSessionStorage();
+  if (!storage) {
     return null;
   }
   try {
-    const raw = window.sessionStorage.getItem(
-      getSessionStorageKey(chainId, userAddress)
+    const raw = storage.getItem(
+      getDecryptSessionStorageKey(chainId, userAddress)
     );
     if (!raw) {
       return null;
@@ -251,12 +273,13 @@ function readCachedDecryptSession(
 }
 
 function writeCachedDecryptSession(session: CachedDecryptSession): void {
-  if (typeof window === "undefined") {
+  const storage = getDefaultSessionStorage();
+  if (!storage) {
     return;
   }
   try {
-    window.sessionStorage.setItem(
-      getSessionStorageKey(session.chainId, session.userAddress),
+    storage.setItem(
+      getDecryptSessionStorageKey(session.chainId, session.userAddress),
       JSON.stringify(session)
     );
   } catch {
@@ -264,21 +287,9 @@ function writeCachedDecryptSession(session: CachedDecryptSession): void {
   }
 }
 
-function removeCachedDecryptSession(
-  chainId: number,
-  userAddress: EvmAddress
-): void {
-  if (typeof window === "undefined") {
-    return;
-  }
-  try {
-    window.sessionStorage.removeItem(getSessionStorageKey(chainId, userAddress));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
-function dedupeChecksummedAddresses(addresses: readonly EvmAddress[]): EvmAddress[] {
+function dedupeChecksummedAddresses(
+  addresses: readonly EvmAddress[]
+): EvmAddress[] {
   const seen = new Set<string>();
   const result: EvmAddress[] = [];
   for (const addr of addresses) {
@@ -296,9 +307,63 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
   const autoInit = options?.autoInit ?? true;
   const networkUrl = options?.networkUrl ?? SEPOLIA_RPC_URL;
 
-  const { address, isConnected } = useAccount();
-  const chainId = useChainId();
+  const {
+    address,
+    isConnected,
+    chainId: walletChainId,
+    status: accountStatus,
+  } = useAccount();
   const { signTypedDataAsync } = useSignTypedData();
+
+  const addressRef = useRef(address);
+  const isConnectedRef = useRef(isConnected);
+  const walletChainIdRef = useRef(walletChainId);
+  const accountStatusRef = useRef(accountStatus);
+  addressRef.current = address;
+  isConnectedRef.current = isConnected;
+  walletChainIdRef.current = walletChainId;
+  accountStatusRef.current = accountStatus;
+
+  const decryptEpochRef = useRef<number>(0);
+  const [decryptEpoch, setDecryptEpoch] = useState<number>(0);
+  const prevContextIdentityRef = useRef<string | null>(null);
+  const manuallyLockedRef = useRef<boolean>(false);
+  const [isManuallyLocked, setIsManuallyLocked] = useState<boolean>(false);
+  const latestDecryptRequestIdRef = useRef<number>(0);
+
+  const getLiveDecryptContext = useCallback(
+    (): DecryptContextSnapshot => ({
+      epoch: decryptEpochRef.current,
+      isConnected:
+        isConnectedRef.current && accountStatusRef.current === "connected",
+      address: addressRef.current,
+      chainId: walletChainIdRef.current,
+    }),
+    []
+  );
+
+  const classifyContextMismatchReason = useCallback(
+    (captured: DecryptContextSnapshot): DecryptCancelReason => {
+      if (manuallyLockedRef.current) {
+        return "manual_lock";
+      }
+      if (!isConnectedRef.current || accountStatusRef.current === "disconnected") {
+        return "disconnected";
+      }
+      if (
+        addressRef.current &&
+        captured.address &&
+        addressRef.current.toLowerCase() !== captured.address.toLowerCase()
+      ) {
+        return "account_changed";
+      }
+      if (walletChainIdRef.current !== captured.chainId) {
+        return "chain_changed";
+      }
+      return "epoch_invalidated";
+    },
+    []
+  );
 
   const [instance, setInstance] = useState<FhevmInstance | null>(null);
   const [isInitializing, setIsInitializing] = useState<boolean>(false);
@@ -324,7 +389,7 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
     return dedupeChecksummedAddresses(list);
   }, []);
 
-  const isSepoliaNetwork = chainId === sepolia.id;
+  const isSepoliaNetwork = walletChainId === sepolia.id && !CHAIN_CONFIG_ERROR;
 
   const initRelayer = useCallback(async (): Promise<FhevmInstance> => {
     if (typeof window === "undefined") {
@@ -360,7 +425,6 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
     let cancelled = false;
 
     void initRelayer().catch(() => {
-      // Error state is captured in initRelayer; callers can retry via initRelayer().
       if (cancelled) return;
     });
 
@@ -370,38 +434,147 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
   }, [autoInit, initRelayer]);
 
   useEffect(() => {
-    if (!address || !isConnected) {
+    const decision = evaluateWalletDecryptSessionTransition({
+      status: accountStatus,
+      isConnected,
+      address,
+      walletChainId,
+      expectedChainId: ACTIVE_CHAIN.id,
+      configError: CHAIN_CONFIG_ERROR,
+      prevIdentity: prevContextIdentityRef.current,
+      manuallyLocked: manuallyLockedRef.current,
+    });
+
+    prevContextIdentityRef.current = decision.nextPrevIdentity;
+
+    if (decision.action === "preserve_pending_hydration") {
       setHasCachedDecryptSession(false);
       return;
     }
+
+    if (decision.bumpEpoch) {
+      decryptEpochRef.current += 1;
+      setDecryptEpoch(decryptEpochRef.current);
+    }
+
+    if (decision.resetManualLock) {
+      manuallyLockedRef.current = false;
+      setIsManuallyLocked(false);
+    }
+
+    if (decision.clearAllSessions) {
+      clearAllDecryptSessions(getDefaultSessionStorage());
+      signatureCoordinator.clear();
+    }
+
+    if (decision.action !== "restore_connected") {
+      setHasCachedDecryptSession(false);
+      return;
+    }
+
+    if (decision.pruneOtherSessions && address) {
+      pruneIncompatibleDecryptSessions(
+        ACTIVE_CHAIN.id,
+        address as EvmAddress,
+        getDefaultSessionStorage()
+      );
+    }
+
+    if (manuallyLockedRef.current) {
+      setHasCachedDecryptSession(false);
+      return;
+    }
+
     const cached = readCachedDecryptSession(
-      sepolia.id,
-      address,
+      ACTIVE_CHAIN.id,
+      address as EvmAddress,
       defaultAuthorizedContracts
     );
     setHasCachedDecryptSession(Boolean(cached));
-  }, [address, isConnected, defaultAuthorizedContracts]);
+  }, [
+    accountStatus,
+    address,
+    isConnected,
+    walletChainId,
+    defaultAuthorizedContracts,
+  ]);
 
-  const clearDecryptSession = useCallback(() => {
-    if (address) {
-      removeCachedDecryptSession(sepolia.id, address);
-    }
-    setHasCachedDecryptSession(false);
-  }, [address]);
+  const clearDecryptSession = useCallback(
+    (clearOpts?: { manualLock?: boolean }) => {
+      decryptEpochRef.current += 1;
+      setDecryptEpoch(decryptEpochRef.current);
+      if (clearOpts?.manualLock) {
+        manuallyLockedRef.current = true;
+        setIsManuallyLocked(true);
+      }
+      clearAllDecryptSessions(getDefaultSessionStorage());
+      signatureCoordinator.clear();
+      setHasCachedDecryptSession(false);
+    },
+    []
+  );
 
   const ensureDecryptSession = useCallback(
     async (
-      requiredContracts: readonly EvmAddress[] = defaultAuthorizedContracts
+      requiredContracts: readonly EvmAddress[] = defaultAuthorizedContracts,
+      sessionOptions?: { interactive?: boolean }
     ): Promise<CachedDecryptSession> => {
-      if (!address || !isConnected) {
-        throw new Error(
-          "Connect your wallet to authorize private FHE decryption."
+      const interactive = sessionOptions?.interactive ?? true;
+
+      if (!interactive && manuallyLockedRef.current) {
+        throw new DecryptCancelledError(
+          "manual_lock",
+          "Private HUD is locked; click Unlock Private HUD to decrypt."
         );
       }
 
+      if (interactive && manuallyLockedRef.current) {
+        manuallyLockedRef.current = false;
+        setIsManuallyLocked(false);
+      }
+
+      const validated = assertDecryptContextReady({
+        isConnected:
+          isConnectedRef.current && accountStatusRef.current === "connected",
+        address: addressRef.current,
+        walletChainId: walletChainIdRef.current,
+        expectedChainId: ACTIVE_CHAIN.id,
+        expectedChainName: ACTIVE_CHAIN.name,
+        configError: CHAIN_CONFIG_ERROR,
+      });
+
+      const capturedContext: DecryptContextSnapshot = {
+        epoch: decryptEpochRef.current,
+        isConnected: true,
+        address: validated.account,
+        chainId: validated.chainId,
+      };
+
       const fheInstance = await initRelayer();
-      const checksummedUser = getAddress(address) as EvmAddress;
+      const checksummedUser = getAddress(validated.account) as EvmAddress;
       const targetChainId = Number(fheInstance.config.chainId);
+      if (targetChainId !== ACTIVE_CHAIN.id) {
+        throw new DecryptCancelledError(
+          "chain_changed",
+          `Private FHE decryption is bound to ${ACTIVE_CHAIN.name} (${ACTIVE_CHAIN.id}), not chain ${targetChainId}.`
+        );
+      }
+
+      assertDecryptContextReady({
+        isConnected:
+          isConnectedRef.current && accountStatusRef.current === "connected",
+        address: addressRef.current,
+        walletChainId: walletChainIdRef.current,
+        expectedChainId: ACTIVE_CHAIN.id,
+        expectedChainName: ACTIVE_CHAIN.name,
+        configError: CHAIN_CONFIG_ERROR,
+      });
+      if (!isDecryptEpochCurrent(capturedContext, getLiveDecryptContext())) {
+        throw new DecryptCancelledError(
+          classifyContextMismatchReason(capturedContext),
+          "Connected wallet context changed during decryption setup."
+        );
+      }
 
       const mergedContracts = dedupeChecksummedAddresses([
         ...defaultAuthorizedContracts,
@@ -424,16 +597,39 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
         return cached;
       }
 
-      const lockKey = `${targetChainId}:${checksummedUser.toLowerCase()}`;
-      const inFlight = inFlightSignatureCache.get(lockKey);
-      if (inFlight) {
-        return inFlight;
+      if (!interactive) {
+        throw new DecryptCancelledError(
+          "interactive_auth_required",
+          "Background decryption skipped because no authorized EIP-712 session is cached."
+        );
       }
 
-      const signingPromise = (async (): Promise<CachedDecryptSession> => {
-        setIsSigningEip712(true);
-        setError(null);
-        try {
+      const lockKey = `${targetChainId}:${checksummedUser.toLowerCase()}`;
+      return signatureCoordinator.runOrJoin({
+        lockKey,
+        capturedEpoch: capturedContext.epoch,
+        getCurrentEpoch: () => decryptEpochRef.current,
+        onSigningStart: () => {
+          setIsSigningEip712(true);
+          setError(null);
+        },
+        onSigningEnd: () => {
+          setIsSigningEip712(false);
+        },
+        onError: (err) => {
+          const message =
+            err instanceof Error
+              ? err.message
+              : "EIP-712 decryption authorization was rejected.";
+          setError(message);
+        },
+        onSuccess: (session) => {
+          if (isDecryptEpochCurrent(capturedContext, getLiveDecryptContext())) {
+            writeCachedDecryptSession(session);
+            setHasCachedDecryptSession(true);
+          }
+        },
+        execute: async () => {
           const keypair = fheInstance.generateKeypair();
           const startTimestamp = Math.max(
             0,
@@ -447,6 +643,22 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
             startTimestamp,
             durationDays
           );
+
+          assertDecryptContextReady({
+            isConnected:
+              isConnectedRef.current && accountStatusRef.current === "connected",
+            address: addressRef.current,
+            walletChainId: walletChainIdRef.current,
+            expectedChainId: ACTIVE_CHAIN.id,
+            expectedChainName: ACTIVE_CHAIN.name,
+            configError: CHAIN_CONFIG_ERROR,
+          });
+          if (!isDecryptEpochCurrent(capturedContext, getLiveDecryptContext())) {
+            throw new DecryptCancelledError(
+              classifyContextMismatchReason(capturedContext),
+              "Wallet context changed before EIP-712 signature."
+            );
+          }
 
           const signature = await signTypedDataAsync({
             account: checksummedUser,
@@ -470,7 +682,14 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
             },
           });
 
-          const session: CachedDecryptSession = {
+          if (!isDecryptEpochCurrent(capturedContext, getLiveDecryptContext())) {
+            throw new DecryptCancelledError(
+              classifyContextMismatchReason(capturedContext),
+              "Wallet context changed before EIP-712 signature completed; discarded."
+            );
+          }
+
+          return {
             publicKey: keypair.publicKey,
             privateKey: keypair.privateKey,
             signature,
@@ -480,42 +699,18 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
             durationDays,
             chainId: targetChainId,
           };
-
-          writeCachedDecryptSession(session);
-          setHasCachedDecryptSession(true);
-          return session;
-        } catch (err) {
-          const message =
-            err instanceof Error
-              ? err.message
-              : "EIP-712 decryption authorization was rejected.";
-          setError(message);
-          throw err;
-        } finally {
-          setIsSigningEip712(false);
-          inFlightSignatureCache.delete(lockKey);
-        }
-      })();
-
-      inFlightSignatureCache.set(lockKey, signingPromise);
-      return signingPromise;
+        },
+      });
     },
     [
-      address,
-      isConnected,
       defaultAuthorizedContracts,
       initRelayer,
       signTypedDataAsync,
+      getLiveDecryptContext,
+      classifyContextMismatchReason,
     ]
   );
 
-  /**
-   * Encrypts a packed VaultHeist turn move (`targetVault`, `bidAmount`, `useSmokeBomb`)
-   * using `instance.createEncryptedInput(contractAddr, signerAddr)` (`add8`, `add16`, `add8` -> `.encrypt()`).
-   *
-   * Note: `signerAddr` MUST match `msg.sender` on-chain (ephemeral session key when enabled,
-   * or the player's connected wallet address otherwise).
-   */
   const encryptHeistMove = useCallback(
     async (
       contractAddr: EvmAddress,
@@ -576,13 +771,10 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
     [initRelayer]
   );
 
-  /**
-   * Decrypts ACL-protected private ciphertexts (`encryptedEnergy`, `encryptedLoot`,
-   * `hasUsedSmoke`, scanned `mysteryVault`) using the cached sessionStorage EIP-712 signature.
-   */
   const decryptPrivateHandles = useCallback(
     async (
-      handlesAndContracts: readonly PrivateHandleRequest[]
+      handlesAndContracts: readonly PrivateHandleRequest[],
+      decryptOptions?: { interactive?: boolean }
     ): Promise<Record<Hex, ClearValueType>> => {
       const validPairs: HandleContractPair[] = [];
       const seenHandles = new Set<string>();
@@ -609,11 +801,23 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
         return {};
       }
 
+      const requestId = ++latestDecryptRequestIdRef.current;
+      const capturedContext = getLiveDecryptContext();
+
       setIsDecrypting(true);
       setError(null);
       try {
         const fheInstance = await initRelayer();
-        const session = await ensureDecryptSession(contractSet);
+        const session = await ensureDecryptSession(contractSet, {
+          interactive: decryptOptions?.interactive ?? true,
+        });
+
+        if (!isDecryptEpochCurrent(capturedContext, getLiveDecryptContext())) {
+          throw new DecryptCancelledError(
+            classifyContextMismatchReason(capturedContext),
+            "Wallet account, lock state, or network changed during FHE session setup; discarded."
+          );
+        }
 
         const decrypted = await fheInstance.userDecrypt(
           validPairs,
@@ -626,25 +830,40 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
           session.durationDays
         );
 
+        if (!isDecryptEpochCurrent(capturedContext, getLiveDecryptContext())) {
+          throw new DecryptCancelledError(
+            classifyContextMismatchReason(capturedContext),
+            "Wallet disconnected, locked, or switched during FHE decryption; stale result discarded."
+          );
+        }
+
         return normalizeClearValuesMap(decrypted);
       } catch (err) {
-        const message =
-          err instanceof Error
-            ? err.message
-            : "Failed to decrypt private FHE handles.";
-        setError(message);
+        if (
+          requestId === latestDecryptRequestIdRef.current &&
+          !(err instanceof DecryptCancelledError)
+        ) {
+          const message =
+            err instanceof Error
+              ? err.message
+              : "Failed to decrypt private FHE handles.";
+          setError(message);
+        }
         throw err;
       } finally {
-        setIsDecrypting(false);
+        if (requestId === latestDecryptRequestIdRef.current) {
+          setIsDecrypting(false);
+        }
       }
     },
-    [initRelayer, ensureDecryptSession]
+    [
+      initRelayer,
+      ensureDecryptSession,
+      getLiveDecryptContext,
+      classifyContextMismatchReason,
+    ]
   );
 
-  /**
-   * Decrypts publicly revealed ciphertexts (`turnVaultWinnerCode`, `revealedMysteryLoot`,
-   * and end-of-match `finalScore`) via `instance.publicDecrypt`.
-   */
   const decryptPublicRoundSummary = useCallback(
     async (
       handles: readonly (Hex | Uint8Array)[]
@@ -706,6 +925,8 @@ export function useFheRelayer(options?: UseFheRelayerOptions) {
     isDecrypting,
     isSigningEip712,
     hasCachedDecryptSession,
+    isManuallyLocked,
+    decryptEpoch,
     error,
     initRelayer,
     ensureDecryptSession,

@@ -37,6 +37,7 @@ export interface EnergyMeterProps {
   hasCachedDecryptSession: boolean;
   isDecrypting: boolean;
   onUnlockPrivateHud: () => Promise<void> | void;
+  onLockPrivateHud?: () => void;
 }
 
 function shortAddress(addr: string): string {
@@ -62,6 +63,7 @@ export function EnergyMeter({
   hasCachedDecryptSession,
   isDecrypting,
   onUnlockPrivateHud,
+  onLockPrivateHud,
 }: EnergyMeterProps) {
   const energyValue = privateHud.energy;
   const lootValue = privateHud.loot;
@@ -89,15 +91,31 @@ export function EnergyMeter({
             </h2>
           </div>
 
-          <span
-            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
-              energyValue !== null
-                ? "border-cipher-500/40 bg-cipher-500/10 text-cipher-400"
-                : "border-vault-500/40 bg-vault-500/10 text-vault-300"
-            }`}
-          >
-            {energyValue !== null ? "DECRYPTED LOCALLY" : "ACL LOCKED"}
-          </span>
+          <div className="flex items-center gap-2">
+            <span
+              className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-semibold ${
+                energyValue !== null
+                  ? "border-cipher-500/40 bg-cipher-500/10 text-cipher-400"
+                  : "border-vault-500/40 bg-vault-500/10 text-vault-300"
+              }`}
+            >
+              {energyValue !== null ? "DECRYPTED LOCALLY" : "ACL LOCKED"}
+            </span>
+            {(energyValue !== null || hasCachedDecryptSession) &&
+              onLockPrivateHud && (
+                <button
+                  type="button"
+                  onClick={onLockPrivateHud}
+                  title="Clear cached EIP-712 decryption key and lock Private HUD"
+                  className="inline-flex items-center gap-1 rounded-full border border-slate-700 bg-obsidian-950 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-slate-300 transition hover:border-rose-500/50 hover:text-rose-300"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                  <span>
+                    {energyValue !== null ? "Lock HUD" : "Clear Session"}
+                  </span>
+                </button>
+              )}
+          </div>
         </div>
 
         {!isPlayerInMatch ? (
