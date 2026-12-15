@@ -8,6 +8,8 @@ Vault Heist is a simultaneous blind-bidding strategy game for **1–4 players** 
 
 Unlike commit-reveal games, **bids, targets, Smoke Bomb usage, and remaining Energy stay encrypted across all 5 turns**—never revealed mid-match to rivals, observers, or mempool sniffers.
 
+> This project is not audited, endorsed or operated by Zama. Use at your own risk.
+
 ---
 
 ## Verified Sepolia Deployment
